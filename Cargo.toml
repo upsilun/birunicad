@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/biruni-engine",
+    "crates/biruni-checks",
+    "crates/biruni-router",
+    "crates/biruni-fab",
+    "crates/biruni-sim",
+    "crates/biruni-render",
+    "crates/biruni-ax",
+    "crates/biruni-cli",
+    "crates/birunicad-app",
+]
+
+[workspace.package]
+version = "0.10.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+biruni-engine = { path = "crates/biruni-engine" }
+biruni-checks = { path = "crates/biruni-checks" }
+biruni-router = { path = "crates/biruni-router" }
+biruni-fab = { path = "crates/biruni-fab" }
+biruni-sim = { path = "crates/biruni-sim" }
+biruni-render = { path = "crates/biruni-render" }
+biruni-ax = { path = "crates/biruni-ax" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+regex = "1.11"
+tiny-skia = "0.11"
+png = "0.17"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+clap = { version = "4.5", features = ["derive"] }
+egui = "0.31"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui_plot = "0.31"
+rfd = "0.15"
+
+[profile.dev]
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+codegen-units = 16

@@ -1,0 +1,21 @@
+[package]
+name = "biruni-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "biruni"
+path = "src/main.rs"
+
+[dependencies]
+biruni-engine.workspace = true
+biruni-checks.workspace = true
+biruni-router.workspace = true
+biruni-fab.workspace = true
+biruni-sim.workspace = true
+biruni-render.workspace = true
+biruni-ax.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

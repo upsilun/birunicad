@@ -1,0 +1,13 @@
+[package]
+name = "biruni-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+biruni-engine.workspace = true
+biruni-checks.workspace = true
+biruni-fab.workspace = true
+serde.workspace = true
+tiny-skia.workspace = true
+png.workspace = true
