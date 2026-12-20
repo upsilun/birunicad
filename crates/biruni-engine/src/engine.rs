@@ -329,6 +329,15 @@ impl Engine {
         self.project.dirty || self.schematic.dirty || self.pcb.dirty
     }
 
+    /// Monotonic design state signature for zero-cost O(1) UI geometry & VBO cache validation.
+    pub fn revision(&self) -> u64 {
+        (self.next_tx_id << 20) ^ (self.history_cursor as u64)
+    }
+
+    pub fn bump_revision(&mut self) {
+        self.next_tx_id = self.next_tx_id.wrapping_add(1);
+    }
+
     pub fn digest(&self) -> DesignDigest {
         DesignDigest {
             project_name: self.project.name.clone(),

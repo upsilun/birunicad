@@ -8,8 +8,8 @@ pub use drill_bom::{
     export_interactive_bom_html, export_pick_and_place_csv,
 };
 pub use gerber::{
-    GerberAperture, GerberDocument, GerberPrimitive, export_all_gerbers, export_layer_gerber_x2,
-    parse_gerber,
+    DrillHit, GerberAperture, GerberDocument, GerberPrimitive, collect_drill_hits,
+    export_all_gerbers, export_layer_gerber_x2, parse_gerber,
 };
 pub use importers::{CadImportFormat, import_third_party_project};
 pub use plot_step::{

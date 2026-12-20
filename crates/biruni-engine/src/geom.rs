@@ -308,3 +308,415 @@ pub fn polygon_area(poly: &[V2]) -> f64 {
     }
     0.5 * sum.abs()
 }
+
+pub fn polygon_signed_area(poly: &[V2]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a.cross(b);
+    }
+    0.5 * sum
+}
+
+/// Ear-clipping triangulator for arbitrary non-convex simple polygons (copper zone pours, custom pads, Gerber G36/G37 regions).
+/// Returns triangle vertex index triples `[i0, i1, i2]` indexing directly into `poly`.
+pub fn triangulate_polygon(poly: &[V2]) -> Vec<[u32; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+
+    // Build deduplicated active vertex index ring
+    let mut idxs: Vec<usize> = Vec::with_capacity(n);
+    for i in 0..n {
+        if idxs.last().is_none_or(|&prev| poly[prev].dist_sq(poly[i]) > 1e-10) {
+            idxs.push(i);
+        }
+    }
+    if idxs.len() >= 2 && poly[idxs[0]].dist_sq(poly[*idxs.last().unwrap()]) <= 1e-10 {
+        idxs.pop();
+    }
+    if idxs.len() < 3 {
+        return Vec::new();
+    }
+
+    let mut signed = 0.0;
+    for i in 0..idxs.len() {
+        let a = poly[idxs[i]];
+        let b = poly[idxs[(i + 1) % idxs.len()]];
+        signed += a.cross(b);
+    }
+    if signed < 0.0 {
+        idxs.reverse();
+    }
+
+    let mut tris = Vec::with_capacity(idxs.len().saturating_sub(2));
+    let mut guard = idxs.len() * idxs.len() + 16;
+
+    while idxs.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = idxs.len();
+        let mut ear_found = false;
+
+        for k in 0..m {
+            let i_prev = idxs[(k + m - 1) % m];
+            let i_curr = idxs[k];
+            let i_next = idxs[(k + 1) % m];
+
+            let a = poly[i_prev];
+            let b = poly[i_curr];
+            let c = poly[i_next];
+
+            let cross = (b - a).cross(c - a);
+            if cross <= 1e-11 {
+                continue;
+            }
+
+            let tri_bb = BBox {
+                min: V2::new(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y)),
+                max: V2::new(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y)),
+            };
+
+            let mut contains_other = false;
+            for &other_idx in &idxs {
+                if other_idx == i_prev || other_idx == i_curr || other_idx == i_next {
+                    continue;
+                }
+                let p = poly[other_idx];
+                if !tri_bb.contains(p) {
+                    continue;
+                }
+                // Keyhole copper-pour bridges reuse coincident vertex positions; do not reject valid ears at shared bridge endpoints!
+                if p.dist_sq(a) <= 1e-8 || p.dist_sq(b) <= 1e-8 || p.dist_sq(c) <= 1e-8 {
+                    continue;
+                }
+                if point_in_triangle(p, a, b, c) {
+                    contains_other = true;
+                    break;
+                }
+            }
+
+            if !contains_other {
+                // Also ensure no polygon boundary edge slices across the diagonal chord (a -> c)!
+                for j in 0..m {
+                    let e0_idx = idxs[j];
+                    let e1_idx = idxs[(j + 1) % m];
+                    let e0 = poly[e0_idx];
+                    let e1 = poly[e1_idx];
+                    if e0.dist_sq(a) <= 1e-8
+                        || e0.dist_sq(c) <= 1e-8
+                        || e1.dist_sq(a) <= 1e-8
+                        || e1.dist_sq(c) <= 1e-8
+                    {
+                        continue;
+                    }
+                    if segments_properly_cross(e0, e1, a, c).is_some() {
+                        contains_other = true;
+                        break;
+                    }
+                }
+            }
+
+            if !contains_other {
+                tris.push([i_prev as u32, i_curr as u32, i_next as u32]);
+                idxs.remove(k);
+                ear_found = true;
+                break;
+            }
+        }
+
+        if !ear_found {
+            // Pick smallest positive convex ear so degenerate keyhole slits never span across the board
+            let mut best_k: Option<usize> = None;
+            let mut smallest_cross = f64::INFINITY;
+            for k in 0..m {
+                let a = poly[idxs[(k + m - 1) % m]];
+                let b = poly[idxs[k]];
+                let c = poly[idxs[(k + 1) % m]];
+                let cr = (b - a).cross(c - a);
+                if cr > 1e-11 && cr < smallest_cross {
+                    smallest_cross = cr;
+                    best_k = Some(k);
+                }
+            }
+            if let Some(k) = best_k {
+                let i_prev = idxs[(k + m - 1) % m];
+                let i_curr = idxs[k];
+                let i_next = idxs[(k + 1) % m];
+                tris.push([i_prev as u32, i_curr as u32, i_next as u32]);
+                idxs.remove(k);
+            } else {
+                idxs.remove(0);
+            }
+        }
+    }
+
+    if idxs.len() == 3 {
+        tris.push([idxs[0] as u32, idxs[1] as u32, idxs[2] as u32]);
+    }
+    tris
+}
+
+#[inline]
+fn point_in_triangle(p: V2, a: V2, b: V2, c: V2) -> bool {
+    let c1 = (b - a).cross(p - a);
+    let c2 = (c - b).cross(p - b);
+    let c3 = (a - c).cross(p - c);
+    c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10
+}
+
+/// Evaluates a 3-point circular arc (`start -> mid -> end`) into `steps + 1` smooth polyline points.
+pub fn sample_3pt_arc(start: V2, mid: V2, end: V2, steps: usize) -> Vec<V2> {
+    let steps = steps.max(4);
+    let d = 2.0 * (start.x * (mid.y - end.y) + mid.x * (end.y - start.y) + end.x * (start.y - mid.y));
+    if d.abs() < 1e-8 {
+        return vec![start, mid, end];
+    }
+    let s2 = start.x * start.x + start.y * start.y;
+    let m2 = mid.x * mid.x + mid.y * mid.y;
+    let e2 = end.x * end.x + end.y * end.y;
+    let ux = (s2 * (mid.y - end.y) + m2 * (end.y - start.y) + e2 * (start.y - mid.y)) / d;
+    let uy = (s2 * (end.x - mid.x) + m2 * (start.x - end.x) + e2 * (mid.x - start.x)) / d;
+    let center = V2::new(ux, uy);
+    let radius = center.dist(start);
+    if !radius.is_finite() || radius > 1e5 {
+        return vec![start, mid, end];
+    }
+
+    let a_start = (start.y - center.y).atan2(start.x - center.x);
+    let a_mid = (mid.y - center.y).atan2(mid.x - center.x);
+    let a_end = (end.y - center.y).atan2(end.x - center.x);
+
+    let norm_pos = |mut a: f64| -> f64 {
+        while a < 0.0 {
+            a += std::f64::consts::TAU;
+        }
+        while a >= std::f64::consts::TAU {
+            a -= std::f64::consts::TAU;
+        }
+        a
+    };
+    let ccw_end = norm_pos(a_end - a_start);
+    let ccw_mid = norm_pos(a_mid - a_start);
+    let sweep = if ccw_mid <= ccw_end {
+        ccw_end
+    } else {
+        ccw_end - std::f64::consts::TAU
+    };
+
+    (0..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            let ang = a_start + sweep * t;
+            V2::new(center.x + radius * ang.cos(), center.y + radius * ang.sin())
+        })
+        .collect()
+}
+
+/// Generates local contour vertices for a rounded rectangle (or sharp rectangle when `r <= 0`).
+pub fn rounded_rect_local_pts(w: f64, h: f64, corner_r: f64) -> Vec<V2> {
+    let hw = (w * 0.5).max(0.01);
+    let hh = (h * 0.5).max(0.01);
+    let r = corner_r.clamp(0.0, hw.min(hh));
+    if r < 1e-4 {
+        return vec![
+            V2::new(-hw, -hh),
+            V2::new(hw, -hh),
+            V2::new(hw, hh),
+            V2::new(-hw, hh),
+        ];
+    }
+    let mut pts = Vec::with_capacity(20);
+    let corners = [
+        (hw - r, hh - r, 0.0_f64),
+        (-hw + r, hh - r, std::f64::consts::FRAC_PI_2),
+        (-hw + r, -hh + r, std::f64::consts::PI),
+        (hw - r, -hh + r, 3.0 * std::f64::consts::FRAC_PI_2),
+    ];
+    for (cx, cy, a0) in corners {
+        for s in 0..=4 {
+            let ang = a0 + (s as f64 / 4.0) * std::f64::consts::FRAC_PI_2;
+            pts.push(V2::new(cx + r * ang.cos(), cy + r * ang.sin()));
+        }
+    }
+    pts
+}
+
+/// Generates local contour vertices for a stadium / oblong oval pad (`w × h`).
+pub fn oval_capsule_local_pts(w: f64, h: f64) -> Vec<V2> {
+    rounded_rect_local_pts(w, h, 0.5 * w.min(h))
+}
+
+/// Precision Hershey/Newstroke-style CAD vector stroke generator in world millimeters (`+Y` down).
+/// Used for manufacturer-compliant Gerber X2 silkscreen/copper legends and zoomed CAD vector text.
+pub fn cad_vector_text_segments(
+    text: &str,
+    origin: V2,
+    height_mm: f64,
+    angle_deg: f64,
+    mirrored_x: bool,
+    centered: bool,
+) -> Vec<(V2, V2)> {
+    let clean = text.replace("Âµ", "u").replace('µ', "u").replace('Ω', "R");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.is_empty() || height_mm <= 0.01 {
+        return Vec::new();
+    }
+    let h = height_mm;
+    let glyph_w = h * 0.68;
+    let adv = h * 0.86;
+    let total_w = (chars.len() as f64 - 1.0) * adv + glyph_w;
+    let start_x = if centered { -0.5 * total_w } else { 0.0 };
+    let start_y = if centered { -0.5 * h } else { -h };
+
+    let rad = (-angle_deg).to_radians();
+    let (sn, cs) = rad.sin_cos();
+    let xform = |mut lx: f64, ly: f64| -> V2 {
+        if mirrored_x {
+            lx = -lx;
+        }
+        let rx = lx * cs - ly * sn;
+        let ry = lx * sn + ly * cs;
+        V2::new(origin.x + rx, origin.y + ry)
+    };
+
+    let mut out = Vec::with_capacity(chars.len() * 6);
+    for (idx, ch) in chars.into_iter().enumerate() {
+        let gx = start_x + idx as f64 * adv;
+        for &(a, b) in cad_glyph_strokes(ch) {
+            let p0 = xform(gx + a[0] as f64 * glyph_w, start_y + a[1] as f64 * h);
+            let p1 = xform(gx + b[0] as f64 * glyph_w, start_y + b[1] as f64 * h);
+            out.push((p0, p1));
+        }
+    }
+    out
+}
+
+pub fn cad_glyph_strokes(ch: char) -> &'static [([f32; 2], [f32; 2])] {
+    match ch {
+        'a'..='z' => cad_glyph_strokes(ch.to_ascii_uppercase()),
+        'A' => &[([0.08, 1.0], [0.5, 0.0]), ([0.5, 0.0], [0.92, 1.0]), ([0.22, 0.64], [0.78, 0.64])],
+        'B' => &[
+            ([0.12, 0.0], [0.12, 1.0]), ([0.12, 0.0], [0.68, 0.0]), ([0.68, 0.0], [0.86, 0.14]),
+            ([0.86, 0.14], [0.86, 0.34]), ([0.86, 0.34], [0.68, 0.48]), ([0.12, 0.48], [0.72, 0.48]),
+            ([0.72, 0.48], [0.9, 0.64]), ([0.9, 0.64], [0.9, 0.86]), ([0.9, 0.86], [0.7, 1.0]), ([0.7, 1.0], [0.12, 1.0]),
+        ],
+        'C' => &[
+            ([0.88, 0.18], [0.7, 0.0]), ([0.7, 0.0], [0.3, 0.0]), ([0.3, 0.0], [0.1, 0.22]),
+            ([0.1, 0.22], [0.1, 0.78]), ([0.1, 0.78], [0.3, 1.0]), ([0.3, 1.0], [0.7, 1.0]), ([0.7, 1.0], [0.88, 0.82]),
+        ],
+        'D' => &[
+            ([0.12, 0.0], [0.12, 1.0]), ([0.12, 0.0], [0.64, 0.0]), ([0.64, 0.0], [0.88, 0.24]),
+            ([0.88, 0.24], [0.88, 0.76]), ([0.88, 0.76], [0.64, 1.0]), ([0.64, 1.0], [0.12, 1.0]),
+        ],
+        'E' => &[([0.86, 0.0], [0.12, 0.0]), ([0.12, 0.0], [0.12, 1.0]), ([0.12, 0.48], [0.72, 0.48]), ([0.12, 1.0], [0.86, 1.0])],
+        'F' => &[([0.86, 0.0], [0.12, 0.0]), ([0.12, 0.0], [0.12, 1.0]), ([0.12, 0.48], [0.72, 0.48])],
+        'G' => &[
+            ([0.88, 0.18], [0.7, 0.0]), ([0.7, 0.0], [0.3, 0.0]), ([0.3, 0.0], [0.1, 0.24]),
+            ([0.1, 0.24], [0.1, 0.78]), ([0.1, 0.78], [0.3, 1.0]), ([0.3, 1.0], [0.86, 1.0]),
+            ([0.86, 1.0], [0.86, 0.54]), ([0.54, 0.54], [0.88, 0.54]),
+        ],
+        'H' => &[([0.14, 0.0], [0.14, 1.0]), ([0.86, 0.0], [0.86, 1.0]), ([0.14, 0.48], [0.86, 0.48])],
+        'I' => &[([0.28, 0.0], [0.72, 0.0]), ([0.5, 0.0], [0.5, 1.0]), ([0.28, 1.0], [0.72, 1.0])],
+        'J' => &[([0.78, 0.0], [0.78, 0.78]), ([0.78, 0.78], [0.56, 1.0]), ([0.56, 1.0], [0.28, 1.0]), ([0.28, 1.0], [0.12, 0.8])],
+        'K' => &[([0.14, 0.0], [0.14, 1.0]), ([0.86, 0.0], [0.14, 0.54]), ([0.36, 0.38], [0.88, 1.0])],
+        'L' => &[([0.14, 0.0], [0.14, 1.0]), ([0.14, 1.0], [0.86, 1.0])],
+        'M' => &[([0.1, 1.0], [0.1, 0.0]), ([0.1, 0.0], [0.5, 0.58]), ([0.5, 0.58], [0.9, 0.0]), ([0.9, 0.0], [0.9, 1.0])],
+        'N' => &[([0.14, 1.0], [0.14, 0.0]), ([0.14, 0.0], [0.86, 1.0]), ([0.86, 1.0], [0.86, 0.0])],
+        'O' => &[
+            ([0.3, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.9, 0.24]), ([0.9, 0.24], [0.9, 0.76]),
+            ([0.9, 0.76], [0.7, 1.0]), ([0.7, 1.0], [0.3, 1.0]), ([0.3, 1.0], [0.1, 0.76]),
+            ([0.1, 0.76], [0.1, 0.24]), ([0.1, 0.24], [0.3, 0.0]),
+        ],
+        'P' => &[
+            ([0.14, 1.0], [0.14, 0.0]), ([0.14, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.88, 0.16]),
+            ([0.88, 0.16], [0.88, 0.36]), ([0.88, 0.36], [0.7, 0.52]), ([0.7, 0.52], [0.14, 0.52]),
+        ],
+        'Q' => &[
+            ([0.3, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.9, 0.24]), ([0.9, 0.24], [0.9, 0.76]),
+            ([0.9, 0.76], [0.7, 1.0]), ([0.7, 1.0], [0.3, 1.0]), ([0.3, 1.0], [0.1, 0.76]),
+            ([0.1, 0.76], [0.1, 0.24]), ([0.1, 0.24], [0.3, 0.0]), ([0.56, 0.68], [0.94, 1.04]),
+        ],
+        'R' => &[
+            ([0.14, 1.0], [0.14, 0.0]), ([0.14, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.88, 0.16]),
+            ([0.88, 0.16], [0.88, 0.34]), ([0.88, 0.34], [0.7, 0.5]), ([0.7, 0.5], [0.14, 0.5]),
+            ([0.52, 0.5], [0.88, 1.0]),
+        ],
+        'S' => &[
+            ([0.86, 0.16], [0.68, 0.0]), ([0.68, 0.0], [0.28, 0.0]), ([0.28, 0.0], [0.12, 0.16]),
+            ([0.12, 0.16], [0.12, 0.34]), ([0.12, 0.34], [0.28, 0.48]), ([0.28, 0.48], [0.72, 0.52]),
+            ([0.72, 0.52], [0.88, 0.68]), ([0.88, 0.68], [0.88, 0.86]), ([0.88, 0.86], [0.7, 1.0]),
+            ([0.7, 1.0], [0.28, 1.0]), ([0.28, 1.0], [0.12, 0.84]),
+        ],
+        'T' => &[([0.08, 0.0], [0.92, 0.0]), ([0.5, 0.0], [0.5, 1.0])],
+        'U' => &[
+            ([0.14, 0.0], [0.14, 0.78]), ([0.14, 0.78], [0.32, 1.0]), ([0.32, 1.0], [0.68, 1.0]),
+            ([0.68, 1.0], [0.86, 0.78]), ([0.86, 0.78], [0.86, 0.0]),
+        ],
+        'V' => &[([0.1, 0.0], [0.5, 1.0]), ([0.5, 1.0], [0.9, 0.0])],
+        'W' => &[([0.06, 0.0], [0.26, 1.0]), ([0.26, 1.0], [0.5, 0.42]), ([0.5, 0.42], [0.74, 1.0]), ([0.74, 1.0], [0.94, 0.0])],
+        'X' => &[([0.12, 0.0], [0.88, 1.0]), ([0.88, 0.0], [0.12, 1.0])],
+        'Y' => &[([0.12, 0.0], [0.5, 0.5]), ([0.88, 0.0], [0.5, 0.5]), ([0.5, 0.5], [0.5, 1.0])],
+        'Z' => &[([0.12, 0.0], [0.88, 0.0]), ([0.88, 0.0], [0.12, 1.0]), ([0.12, 1.0], [0.88, 1.0])],
+        '0' => &[
+            ([0.3, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.88, 0.22]), ([0.88, 0.22], [0.88, 0.78]),
+            ([0.88, 0.78], [0.7, 1.0]), ([0.7, 1.0], [0.3, 1.0]), ([0.3, 1.0], [0.12, 0.78]),
+            ([0.12, 0.78], [0.12, 0.22]), ([0.12, 0.22], [0.3, 0.0]), ([0.22, 0.82], [0.78, 0.18]),
+        ],
+        '1' => &[([0.26, 0.22], [0.52, 0.0]), ([0.52, 0.0], [0.52, 1.0]), ([0.24, 1.0], [0.78, 1.0])],
+        '2' => &[
+            ([0.14, 0.22], [0.32, 0.0]), ([0.32, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.88, 0.18]),
+            ([0.88, 0.18], [0.88, 0.38]), ([0.88, 0.38], [0.12, 1.0]), ([0.12, 1.0], [0.88, 1.0]),
+        ],
+        '3' => &[
+            ([0.16, 0.14], [0.32, 0.0]), ([0.32, 0.0], [0.72, 0.0]), ([0.72, 0.0], [0.86, 0.18]),
+            ([0.86, 0.18], [0.86, 0.34]), ([0.86, 0.34], [0.68, 0.48]), ([0.42, 0.48], [0.68, 0.48]),
+            ([0.68, 0.48], [0.88, 0.66]), ([0.88, 0.66], [0.88, 0.84]), ([0.88, 0.84], [0.7, 1.0]),
+            ([0.7, 1.0], [0.3, 1.0]), ([0.3, 1.0], [0.14, 0.84]),
+        ],
+        '4' => &[([0.72, 1.0], [0.72, 0.0]), ([0.72, 0.0], [0.1, 0.66]), ([0.1, 0.66], [0.92, 0.66])],
+        '5' => &[
+            ([0.84, 0.0], [0.18, 0.0]), ([0.18, 0.0], [0.14, 0.46]), ([0.14, 0.46], [0.68, 0.42]),
+            ([0.68, 0.42], [0.88, 0.58]), ([0.88, 0.58], [0.88, 0.84]), ([0.88, 0.84], [0.68, 1.0]),
+            ([0.68, 1.0], [0.28, 1.0]), ([0.28, 1.0], [0.12, 0.84]),
+        ],
+        '6' => &[
+            ([0.8, 0.12], [0.64, 0.0]), ([0.64, 0.0], [0.32, 0.0]), ([0.32, 0.0], [0.12, 0.28]),
+            ([0.12, 0.28], [0.12, 0.8]), ([0.12, 0.8], [0.3, 1.0]), ([0.3, 1.0], [0.7, 1.0]),
+            ([0.7, 1.0], [0.88, 0.8]), ([0.88, 0.8], [0.88, 0.62]), ([0.88, 0.62], [0.68, 0.46]),
+            ([0.68, 0.46], [0.12, 0.52]),
+        ],
+        '7' => &[([0.12, 0.0], [0.88, 0.0]), ([0.88, 0.0], [0.36, 1.0])],
+        '8' => &[
+            ([0.3, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.86, 0.16]), ([0.86, 0.16], [0.86, 0.34]),
+            ([0.86, 0.34], [0.7, 0.48]), ([0.7, 0.48], [0.3, 0.48]), ([0.3, 0.48], [0.14, 0.34]),
+            ([0.14, 0.34], [0.14, 0.16]), ([0.14, 0.16], [0.3, 0.0]), ([0.3, 0.48], [0.12, 0.64]),
+            ([0.12, 0.64], [0.12, 0.84]), ([0.12, 0.84], [0.3, 1.0]), ([0.3, 1.0], [0.7, 1.0]),
+            ([0.7, 1.0], [0.88, 0.84]), ([0.88, 0.84], [0.88, 0.64]), ([0.88, 0.64], [0.7, 0.48]),
+        ],
+        '9' => &[
+            ([0.88, 0.46], [0.32, 0.52]), ([0.32, 0.52], [0.12, 0.36]), ([0.12, 0.36], [0.12, 0.18]),
+            ([0.12, 0.18], [0.3, 0.0]), ([0.3, 0.0], [0.7, 0.0]), ([0.7, 0.0], [0.88, 0.2]),
+            ([0.88, 0.2], [0.88, 0.76]), ([0.88, 0.76], [0.68, 1.0]), ([0.68, 1.0], [0.28, 1.0]),
+        ],
+        '-' => &[([0.18, 0.5], [0.82, 0.5])],
+        '+' => &[([0.16, 0.5], [0.84, 0.5]), ([0.5, 0.18], [0.5, 0.82])],
+        '_' => &[([0.08, 1.0], [0.92, 1.0])],
+        '.' | ',' => &[([0.44, 0.88], [0.56, 0.88]), ([0.56, 0.88], [0.56, 1.0]), ([0.56, 1.0], [0.44, 1.0]), ([0.44, 1.0], [0.44, 0.88])],
+        ':' => &[([0.45, 0.28], [0.55, 0.35]), ([0.45, 0.78], [0.55, 0.85])],
+        '/' => &[([0.84, 0.0], [0.16, 1.0])],
+        '(' => &[([0.66, 0.0], [0.36, 0.32]), ([0.36, 0.32], [0.36, 0.68]), ([0.36, 0.68], [0.66, 1.0])],
+        ')' => &[([0.34, 0.0], [0.64, 0.32]), ([0.64, 0.32], [0.64, 0.68]), ([0.64, 0.68], [0.34, 1.0])],
+        '~' => &[([0.12, 0.56], [0.36, 0.38]), ([0.36, 0.38], [0.64, 0.62]), ([0.64, 0.62], [0.88, 0.44])],
+        '#' => &[([0.32, 0.1], [0.28, 0.9]), ([0.72, 0.1], [0.68, 0.9]), ([0.12, 0.36], [0.88, 0.36]), ([0.12, 0.64], [0.88, 0.64])],
+        '*' => &[([0.2, 0.24], [0.8, 0.76]), ([0.8, 0.24], [0.2, 0.76]), ([0.5, 0.14], [0.5, 0.86])],
+        _ => &[],
+    }
+}

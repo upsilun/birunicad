@@ -815,9 +815,9 @@ pub fn render_gerber_pixmap(doc: &GerberDocument, opts: &RenderOptions) -> Resul
 
     for prim in &doc.primitives {
         match prim {
-            GerberPrimitive::Region { pts } => {
+            GerberPrimitive::Region { pts, .. } => {
                 let spts: Vec<(f32, f32)> = pts.iter().map(|&p| vm.pt(p)).collect();
-                fill_poly(&mut pix, &spts, col.with_alpha(0.38));
+                fill_poly(&mut pix, &spts, col.with_alpha(0.68));
             }
             GerberPrimitive::Draw { start, end, width } => {
                 draw_line(&mut pix, vm.pt(*start), vm.pt(*end), vm.len(*width), col);

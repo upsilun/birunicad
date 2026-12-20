@@ -1,4 +1,7 @@
-use crate::geom::{BBox, V2, fp_local_to_board, point_in_polygon, point_on_segment};
+use crate::geom::{
+    BBox, V2, fp_local_to_board, oval_capsule_local_pts, point_in_polygon, point_on_segment,
+    rounded_rect_local_pts,
+};
 use crate::project::{StackupConfig, StackupLayer};
 use crate::sch::Schematic;
 use crate::sexpr::{self, SExpr};
@@ -99,6 +102,9 @@ pub struct Pad {
     pub roundrect_rratio: f64,
     /// KiCad 10 internal jumpered pad group
     pub jumper_group: Option<u32>,
+    /// Exact custom polygon primitives in pad-local coordinates
+    #[serde(default)]
+    pub custom_polygons: Vec<Vec<V2>>,
     pub uuid: String,
 }
 
@@ -218,6 +224,57 @@ impl Footprint {
 
     pub fn pad_board_pos(&self, pad: &Pad) -> V2 {
         fp_local_to_board(pad.at, self.at, self.rotation_deg, self.is_back())
+    }
+
+    /// Computes exact board-space polygon contour(s) for `pad` (handling footprint + pad rotation,
+    /// custom polygon primitives, rounded rectangles, stadium ovals, circles, and mask/paste margin `expand_mm`).
+    pub fn pad_world_polygons(&self, pad: &Pad, expand_mm: f64) -> Vec<Vec<V2>> {
+        let center = self.pad_board_pos(pad);
+        // KiCad pad `angle_deg` is already absolute in board degrees in modern `.kicad_pcb` (or relative in `.kicad_mod`);
+        // when `pad.angle_deg` equals `self.rotation_deg` or `0.0`, handle properly:
+        let rel_pad_deg = if (pad.angle_deg - self.rotation_deg).abs() < 1e-3 {
+            self.rotation_deg
+        } else if pad.angle_deg.abs() < 1e-3 {
+            self.rotation_deg
+        } else {
+            pad.angle_deg
+        };
+        let rad = (-rel_pad_deg).to_radians();
+        let (sn, cs) = rad.sin_cos();
+        let xform = |p: V2| -> V2 {
+            let mut ly = p.y;
+            if self.is_back() {
+                ly = -ly;
+            }
+            V2::new(center.x + p.x * cs - ly * sn, center.y + p.x * sn + ly * cs)
+        };
+
+        if pad.shape == PadShape::Custom && !pad.custom_polygons.is_empty() {
+            return pad
+                .custom_polygons
+                .iter()
+                .map(|poly| poly.iter().map(|&pt| fp_local_to_board(pad.at + pt, self.at, self.rotation_deg, self.is_back())).collect())
+                .collect();
+        }
+
+        let w = (pad.size.x + 2.0 * expand_mm).max(0.05);
+        let h = (pad.size.y + 2.0 * expand_mm).max(0.05);
+        let local = match pad.shape {
+            PadShape::Circle => (0..20)
+                .map(|i| {
+                    let a = (i as f64 / 20.0) * std::f64::consts::TAU;
+                    let r = 0.5 * w.max(h);
+                    V2::new(r * a.cos(), r * a.sin())
+                })
+                .collect(),
+            PadShape::Oval => oval_capsule_local_pts(w, h),
+            PadShape::RoundRect => {
+                let cr = (w.min(h) * pad.roundrect_rratio.clamp(0.05, 0.5)).max(0.02);
+                rounded_rect_local_pts(w, h, cr)
+            }
+            PadShape::Rect | PadShape::Trapezoid | PadShape::Custom => rounded_rect_local_pts(w, h, 0.0),
+        };
+        vec![local.into_iter().map(xform).collect()]
     }
 
     pub fn board_bbox(&self) -> BBox {
@@ -1165,6 +1222,7 @@ pub fn make_default_footprint_for(reference: &str, value: &str, lib_id: &str, at
                 net_name: String::new(),
                 roundrect_rratio: 0.25,
                 jumper_group: None,
+                custom_polygons: Vec::new(),
                 uuid: Uuid::new_v4().to_string(),
             });
             pads.push(Pad {
@@ -1180,6 +1238,7 @@ pub fn make_default_footprint_for(reference: &str, value: &str, lib_id: &str, at
                 net_name: String::new(),
                 roundrect_rratio: 0.25,
                 jumper_group: None,
+                custom_polygons: Vec::new(),
                 uuid: Uuid::new_v4().to_string(),
             });
         }
@@ -1198,6 +1257,7 @@ pub fn make_default_footprint_for(reference: &str, value: &str, lib_id: &str, at
                 net_name: String::new(),
                 roundrect_rratio: 0.25,
                 jumper_group: None,
+                custom_polygons: Vec::new(),
                 uuid: Uuid::new_v4().to_string(),
             });
         }
@@ -1309,28 +1369,33 @@ fn parse_footprint(node: &SExpr, net_map: &HashMap<u32, String>) -> Option<Footp
             }
             properties.insert(k.to_string(), v.to_string());
 
-            let (px, py, pa) = p.child_xya("at").unwrap_or((0.0, 0.0, 0.0));
-            let pl = p.child_str("layer").unwrap_or("F.SilkS").to_string();
-            let hidden = p.flag_enabled("hide")
-                || p.child_named("effects").is_some_and(|e| e.flag_enabled("hide"));
-            let size = p
-                .child_named("effects")
-                .and_then(|e| e.child_named("font"))
-                .and_then(|f| f.child_xy("size"))
-                .map(|(w, _)| w)
-                .unwrap_or(1.0);
-            graphics.push(GraphicShape::Text {
-                text: v.to_string(),
-                at: V2::new(px, py),
-                angle_deg: pa,
-                size,
-                layer: pl,
-                hidden,
-                uuid: p
-                    .child_str("uuid")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            });
+            // Only emit physical board silkscreen/fab text if the `(property ...)` explicitly specifies a `(layer ...)`
+            // and is not a `ki_*` library metadata filter (`ki_fp_filters`, `ki_keywords`, etc.)!
+            if !k.starts_with("ki_") {
+                if let Some(pl_str) = p.child_str("layer") {
+                    let (px, py, pa) = p.child_xya("at").unwrap_or((0.0, 0.0, 0.0));
+                    let hidden = p.flag_enabled("hide")
+                        || p.child_named("effects").is_some_and(|e| e.flag_enabled("hide"));
+                    let size = p
+                        .child_named("effects")
+                        .and_then(|e| e.child_named("font"))
+                        .and_then(|f| f.child_xy("size"))
+                        .map(|(w, _)| w)
+                        .unwrap_or(1.0);
+                    graphics.push(GraphicShape::Text {
+                        text: v.to_string(),
+                        at: V2::new(px, py),
+                        angle_deg: pa,
+                        size,
+                        layer: pl_str.to_string(),
+                        hidden,
+                        uuid: p
+                            .child_str("uuid")
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+                    });
+                }
+            }
         }
     }
 
@@ -1345,9 +1410,15 @@ fn parse_footprint(node: &SExpr, net_map: &HashMap<u32, String>) -> Option<Footp
         }
         let (px, py, pa) = ft.child_xya("at").unwrap_or((0.0, 0.0, 0.0));
         let pl = ft.child_str("layer").unwrap_or("F.SilkS").to_string();
-        let hidden = ft.flag_enabled("hide");
+        let hidden = ft.flag_enabled("hide")
+            || ft.child_named("effects").is_some_and(|e| e.flag_enabled("hide"));
+        let resolved_txt = if txt == "${REFERENCE}" {
+            reference.clone()
+        } else {
+            txt
+        };
         graphics.push(GraphicShape::Text {
-            text: txt,
+            text: resolved_txt,
             at: V2::new(px, py),
             angle_deg: pa,
             size: 1.0,
@@ -1375,15 +1446,22 @@ fn parse_footprint(node: &SExpr, net_map: &HashMap<u32, String>) -> Option<Footp
         let shape = PadShape::from_kicad(pn.str_at(3).unwrap_or("oval"));
         let (px, py, pa) = pn.child_xya("at").unwrap_or((0.0, 0.0, 0.0));
         let (mut sx, mut sy) = pn.child_xy("size").unwrap_or((1.0, 1.0));
+        let mut custom_polygons = Vec::new();
         if shape == PadShape::Custom {
             if let Some(prims) = pn.child_named("primitives") {
                 let mut pbb = BBox::EMPTY;
                 for poly in prims.children_named("gr_poly") {
                     if let Some(pts_n) = poly.child_named("pts") {
+                        let mut cpoly = Vec::new();
                         for xy in pts_n.children_named("xy") {
                             if let (Some(x), Some(y)) = (xy.f64_at(1), xy.f64_at(2)) {
-                                pbb.include(V2::new(x, y));
+                                let pt = V2::new(x, y);
+                                pbb.include(pt);
+                                cpoly.push(pt);
                             }
+                        }
+                        if cpoly.len() >= 3 {
+                            custom_polygons.push(cpoly);
                         }
                     }
                 }
@@ -1439,6 +1517,7 @@ fn parse_footprint(node: &SExpr, net_map: &HashMap<u32, String>) -> Option<Footp
             net_name,
             roundrect_rratio: rratio,
             jumper_group,
+            custom_polygons,
             uuid: puuid,
         });
     }

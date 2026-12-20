@@ -1,25 +1,32 @@
+use crate::studio3d::{GpuVertex3D, build_pcb_3d_scene_vertices};
 use biruni_ax::{
     run_blender_bridge, run_fab_bundle_plugin, run_lcsc_import, run_panelizer, run_via_stitching,
 };
 use biruni_checks::{DrcReport, ErcReport, GraphicalRule, RuleSet, run_drc, run_erc};
+use biruni_engine::geom::{BBox, V2, triangulate_polygon};
+use biruni_engine::library::LibraryHit;
+use biruni_engine::pcb::RatsnestLine;
 use biruni_engine::sch::LabelKind;
-use biruni_engine::{Command, Engine, Transaction, V2};
+use biruni_engine::{Command, Engine, Transaction};
 use biruni_fab::{
-    BomRow, FabPreset, GerberDocument, build_bom, export_layer_gerber_x2, parse_gerber,
+    BomRow, DrillHit, FabPreset, GerberDocument, build_bom, collect_drill_hits,
+    export_layer_gerber_x2, parse_gerber,
 };
 use biruni_render::{Appearance, LayerPalette};
 use biruni_router::{AutorouteOptions, autoroute_board, fill_all_zones, tune_net};
 use biruni_sim::{SimResult, run_simulation};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryView {
     Schematic,
     Board,
     Studio3D,
-    Libraries,
     Gerber,
+    Libraries,
     Assembly,
 }
 
@@ -28,19 +35,19 @@ impl PrimaryView {
         Self::Schematic,
         Self::Board,
         Self::Studio3D,
-        Self::Libraries,
         Self::Gerber,
+        Self::Libraries,
         Self::Assembly,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Schematic => "Schematic",
-            Self::Board => "Board",
-            Self::Studio3D => "3D Studio",
-            Self::Libraries => "Libraries",
-            Self::Gerber => "Gerber",
-            Self::Assembly => "Assembly",
+            Self::Schematic => "SCHEMATIC",
+            Self::Board => "PCB LAYOUT",
+            Self::Studio3D => "3D VIEWER",
+            Self::Gerber => "GERBER CAM",
+            Self::Libraries => "LIBRARIES",
+            Self::Assembly => "BOM / ASSEMBLY",
         }
     }
 }
@@ -69,20 +76,37 @@ pub enum ActiveTool {
 }
 
 impl ActiveTool {
+    pub fn short_code(self) -> &'static str {
+        match self {
+            Self::Select => "SEL",
+            Self::Lasso => "LAS",
+            Self::PlaceSymbol => "SYM",
+            Self::DrawWire => "WIR",
+            Self::DrawBus => "BUS",
+            Self::PlaceLabel => "LBL",
+            Self::PlaceNoConnect => "N/C",
+            Self::RouteTrack => "TRK",
+            Self::RouteDiffPair => "DIF",
+            Self::TuneTrack => "TUN",
+            Self::PlaceVia => "VIA",
+            Self::DrawZone => "ZON",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Select => "Select",
-            Self::Lasso => "Lasso",
-            Self::PlaceSymbol => "Symbol (A)",
-            Self::DrawWire => "Wire (W)",
-            Self::DrawBus => "Bus (B)",
-            Self::PlaceLabel => "Label (L)",
-            Self::PlaceNoConnect => "No-Conn (Q)",
-            Self::RouteTrack => "Route (X)",
-            Self::RouteDiffPair => "Diff Pair (6)",
-            Self::TuneTrack => "Tune (7)",
-            Self::PlaceVia => "Via (V)",
-            Self::DrawZone => "Zone",
+            Self::Select => "Select [Esc]",
+            Self::Lasso => "Freeform Lasso",
+            Self::PlaceSymbol => "Place Symbol [A]",
+            Self::DrawWire => "Draw Wire [W]",
+            Self::DrawBus => "Draw Bus [B]",
+            Self::PlaceLabel => "Net Label [L]",
+            Self::PlaceNoConnect => "No-Connect [Q]",
+            Self::RouteTrack => "Route 45° Track [X]",
+            Self::RouteDiffPair => "Route Diff Pair [6]",
+            Self::TuneTrack => "Delay Tune [7]",
+            Self::PlaceVia => "Place Via [V]",
+            Self::DrawZone => "Copper Zone",
         }
     }
 }
@@ -112,6 +136,14 @@ impl Default for Camera2D {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedZoneMesh {
+    pub layer: String,
+    pub bbox: BBox,
+    pub pts: Vec<V2>,
+    pub tris: Vec<[u32; 3]>,
+}
+
 pub struct BiruniAppState {
     pub tabs: Vec<Engine>,
     pub active_tab: usize,
@@ -127,24 +159,28 @@ pub struct BiruniAppState {
     pub cam_3d_yaw: f64,
     pub cam_3d_pitch: f64,
     pub cam_3d_zoom: f64,
+    pub cam_3d_pan: V2,
 
-    /// Currently viewed sub-sheet index (`None` = root schematic, `Some(i)` = `sheets[i]`)
     pub active_subsheet: Option<usize>,
 
     pub active_pcb_layer: String,
     pub hidden_layers: BTreeSet<String>,
     pub show_ratsnest: bool,
     pub show_hop_overs: bool,
+    pub show_zone_fills: bool,
+    pub show_pad_nets: bool,
+    pub units_mm: bool,
     pub grid_step_mm: f64,
     pub route_width_mm: f64,
     pub route_posture_straight: bool,
-    pub target_z0_ohm: f64,
 
-    // Cross-probed selection
+    // Cross-probed selection & CAD relative origin (`Space` key)
     pub selected_refs: BTreeSet<String>,
     pub selected_net: Option<String>,
     pub hovered_net: Option<String>,
     pub cursor_world: V2,
+    pub relative_origin: V2,
+    pub fps_smoothed: f32,
 
     // Interactive drawing in-progress state
     pub pending_anchor: Option<V2>,
@@ -159,6 +195,7 @@ pub struct BiruniAppState {
     pub place_local_power: bool,
 
     // Checks, Rules, Simulation
+    pub left_dock_open: bool,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
     pub rules: RuleSet,
@@ -169,15 +206,32 @@ pub struct BiruniAppState {
     pub spice_command: String,
     pub last_sim_result: Option<SimResult>,
 
-    // Library Editor & CSV Pin Table state
+    // Library Editor & CSV Pin Table state (with zero-disk-stall caches!)
     pub lib_search_query: String,
     pub selected_lib_symbol_id: String,
     pub csv_pin_buffer: String,
     pub lib_footprint_query: String,
+    pub cached_sym_query: Option<String>,
+    pub cached_sym_hits: Vec<LibraryHit>,
+    pub cached_fp_query: Option<String>,
+    pub cached_fp_hits: Vec<LibraryHit>,
 
-    // Gerber Viewer state
+    // Gerber X2 Multi-Layer CAM Viewer state
     pub active_gerber_layer: String,
+    pub gerber_composite_mode: bool,
+    pub gerber_visible_layers: BTreeSet<String>,
+    pub show_gerber_source: bool,
     pub cached_gerbers: BTreeMap<String, GerberDocument>,
+    pub cached_drill_hits: Vec<DrillHit>,
+
+    // Zero-Lag 2D & 3D Geometry Caches
+    pub cached_pcb_key: (usize, u64),
+    pub cached_ratsnest: Vec<RatsnestLine>,
+    pub cached_zone_meshes: Vec<CachedZoneMesh>,
+    pub cached_sch_key: (usize, u64, Option<usize>),
+    pub cached_hop_overs: Vec<(usize, V2)>,
+    pub cached_3d_key: u64,
+    pub cached_3d_vertices: Arc<Vec<GpuVertex3D>>,
 
     // Assembly Workbench state
     pub soldered_refs: BTreeSet<String>,
@@ -201,8 +255,6 @@ pub struct BiruniAppState {
     pub tune_target_ps: f64,
     pub tune_use_time_domain: bool,
 
-    // Customizable toolbar visibility
-    pub show_extended_toolbar: bool,
     pub status_toast: String,
 }
 
@@ -214,27 +266,32 @@ impl BiruniAppState {
             view: PrimaryView::Board,
             split_mode: SplitMode::Single,
             tool: ActiveTool::Select,
-            appearance: Appearance::Porcelain,
+            appearance: Appearance::Cold, // Industrial Dark Slate CAD Workstation default
             layer_palette: LayerPalette::Biruni,
             sch_cam: Camera2D::default(),
             pcb_cam: Camera2D::default(),
             gerber_cam: Camera2D::default(),
-            cam_3d_yaw: -34.0,
-            cam_3d_pitch: 52.0,
-            cam_3d_zoom: 1.0,
+            cam_3d_yaw: -32.0,
+            cam_3d_pitch: 46.0,
+            cam_3d_zoom: 1.08,
+            cam_3d_pan: V2::ZERO,
             active_subsheet: None,
             active_pcb_layer: "F.Cu".into(),
             hidden_layers: BTreeSet::new(),
             show_ratsnest: true,
             show_hop_overs: true,
+            show_zone_fills: true,
+            show_pad_nets: true,
+            units_mm: true,
             grid_step_mm: 0.5,
             route_width_mm: 0.25,
             route_posture_straight: true,
-            target_z0_ohm: 50.0,
             selected_refs: BTreeSet::new(),
             selected_net: None,
             hovered_net: None,
             cursor_world: V2::ZERO,
+            relative_origin: V2::ZERO,
+            fps_smoothed: 144.0,
             pending_anchor: None,
             zone_draft_pts: Vec::new(),
             lasso_trail: Vec::new(),
@@ -243,6 +300,7 @@ impl BiruniAppState {
             place_label_text: "NET_CLK".into(),
             place_label_kind: LabelKind::Local,
             place_local_power: false,
+            left_dock_open: true,
             right_dock_open: true,
             right_dock_tab: RightDockTab::Checks,
             rules: RuleSet::default(),
@@ -255,8 +313,23 @@ impl BiruniAppState {
             selected_lib_symbol_id: "Regulator_Linear:L7805".into(),
             csv_pin_buffer: String::new(),
             lib_footprint_query: "0603".into(),
+            cached_sym_query: None,
+            cached_sym_hits: Vec::new(),
+            cached_fp_query: None,
+            cached_fp_hits: Vec::new(),
             active_gerber_layer: "F.Cu".into(),
+            gerber_composite_mode: true,
+            gerber_visible_layers: BTreeSet::new(),
+            show_gerber_source: false,
             cached_gerbers: BTreeMap::new(),
+            cached_drill_hits: Vec::new(),
+            cached_pcb_key: (usize::MAX, 0),
+            cached_ratsnest: Vec::new(),
+            cached_zone_meshes: Vec::new(),
+            cached_sch_key: (usize::MAX, 0, None),
+            cached_hop_overs: Vec::new(),
+            cached_3d_key: 0,
+            cached_3d_vertices: Arc::new(Vec::new()),
             soldered_refs: BTreeSet::new(),
             assembly_filter_side: "All".into(),
             palette_open: false,
@@ -273,11 +346,11 @@ impl BiruniAppState {
             lcsc_val: "10k".into(),
             tune_target_ps: 180.0,
             tune_use_time_domain: true,
-            show_extended_toolbar: true,
-            status_toast: "Ready — Press Ctrl+K for Command Palette, Ctrl+J for Agent Review".into(),
+            status_toast: "Ready".into(),
         };
         s.refresh_checks();
         s.refresh_csv_buffer();
+        s.ensure_pcb_caches();
         s
     }
 
@@ -287,6 +360,92 @@ impl BiruniAppState {
 
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.tabs[self.active_tab]
+    }
+
+    /// Ensures ratsnest airwires and non-convex copper zone triangulations are computed ONLY once per PCB revision!
+    pub fn ensure_pcb_caches(&mut self) {
+        let key = (self.active_tab, self.engine().revision());
+        if self.cached_pcb_key == key {
+            return;
+        }
+        let pcb = &self.tabs[self.active_tab].pcb;
+        self.cached_ratsnest = pcb.compute_ratsnest();
+        let mut meshes = Vec::new();
+        for z in &pcb.zones {
+            if z.is_keepout {
+                continue;
+            }
+            for fp in &z.filled_polygons {
+                if fp.pts.len() >= 3 {
+                    let mut bb = BBox::EMPTY;
+                    for &p in &fp.pts {
+                        bb.include(p);
+                    }
+                    let tris = triangulate_polygon(&fp.pts);
+                    if !tris.is_empty() {
+                        meshes.push(CachedZoneMesh {
+                            layer: fp.layer.clone(),
+                            bbox: bb,
+                            pts: fp.pts.clone(),
+                            tris,
+                        });
+                    }
+                }
+            }
+        }
+        self.cached_zone_meshes = meshes;
+        self.cached_pcb_key = key;
+    }
+
+    /// Ensures schematic wire hop-over intersections are computed ONLY once per schematic revision/subsheet!
+    pub fn ensure_sch_caches(&mut self) {
+        let key = (self.active_tab, self.engine().revision(), self.active_subsheet);
+        if self.cached_sch_key == key {
+            return;
+        }
+        let active_sch = match self.active_subsheet {
+            Some(idx) => self.tabs[self.active_tab]
+                .schematic
+                .sheets
+                .get(idx)
+                .and_then(|sh| sh.sub_sheet.as_deref())
+                .unwrap_or(&self.tabs[self.active_tab].schematic),
+            None => &self.tabs[self.active_tab].schematic,
+        };
+        self.cached_hop_overs = active_sch.compute_wire_hop_overs();
+        self.cached_sch_key = key;
+    }
+
+    /// Ensures 3D VRML + PCB triangle vertex buffer is built ONLY when board revision, mask finish, or selection changes!
+    pub fn ensure_3d_mesh_cache(&mut self) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.active_tab.hash(&mut hasher);
+        self.engine().revision().hash(&mut hasher);
+        self.engine().pcb.stackup.solder_mask_color.hash(&mut hasher);
+        self.engine().pcb.stackup.surface_finish.hash(&mut hasher);
+        for r in &self.selected_refs {
+            r.hash(&mut hasher);
+        }
+        let key = hasher.finish().max(1);
+        if self.cached_3d_key == key {
+            return;
+        }
+        let verts = build_pcb_3d_scene_vertices(&self.tabs[self.active_tab], &self.selected_refs);
+        self.cached_3d_vertices = Arc::new(verts);
+        self.cached_3d_key = key;
+    }
+
+    pub fn ensure_lib_caches(&mut self) {
+        if self.cached_sym_query.as_deref() != Some(self.lib_search_query.as_str()) {
+            let q = self.lib_search_query.clone();
+            self.cached_sym_hits = self.engine_mut().libraries.search_symbols(&q, 100);
+            self.cached_sym_query = Some(q);
+        }
+        if self.cached_fp_query.as_deref() != Some(self.lib_footprint_query.as_str()) {
+            let q = self.lib_footprint_query.clone();
+            self.cached_fp_hits = self.engine().libraries.search_footprints(&q, 100);
+            self.cached_fp_query = Some(q);
+        }
     }
 
     pub fn demo_copies_dir() -> PathBuf {
@@ -322,18 +481,33 @@ impl BiruniAppState {
         eff_rules.graphical_rules = self.rules.graphical_rules.clone();
         self.drc_report = run_drc(&eng.pcb, &eng.project, &eff_rules);
         self.erc_report = run_erc(&eng.schematic);
+        self.ensure_pcb_caches();
     }
 
     pub fn refresh_gerbers(&mut self) {
         self.cached_gerbers.clear();
         let eng = &self.tabs[self.active_tab];
         let mut layers = eng.pcb.copper_layers();
-        for extra in ["F.SilkS", "B.SilkS", "F.Mask", "B.Mask", "Edge.Cuts"] {
+        for extra in [
+            "F.SilkS",
+            "B.SilkS",
+            "F.Mask",
+            "B.Mask",
+            "F.Paste",
+            "B.Paste",
+            "Edge.Cuts",
+        ] {
             layers.push(extra.into());
         }
-        for l in layers {
-            let gbr = export_layer_gerber_x2(&eng.pcb, &l);
-            self.cached_gerbers.insert(l.clone(), parse_gerber(&l, &gbr));
+        for l in &layers {
+            let gbr = export_layer_gerber_x2(&eng.pcb, l);
+            self.cached_gerbers.insert(l.clone(), parse_gerber(l, &gbr));
+        }
+        self.cached_drill_hits = collect_drill_hits(&eng.pcb);
+        if self.gerber_visible_layers.is_empty() {
+            for l in ["B.Cu", "F.Cu", "F.Mask", "F.SilkS", "Edge.Cuts", "Drills.PTH", "Drills.NPTH"] {
+                self.gerber_visible_layers.insert(l.to_string());
+            }
         }
     }
 
@@ -350,7 +524,6 @@ impl BiruniAppState {
         }
     }
 
-    /// Selects a component reference and cross-probes cameras across Schematic and Board!
     pub fn select_and_cross_probe(&mut self, reference: &str, fly_camera: bool) {
         self.selected_refs.clear();
         self.selected_refs.insert(reference.to_string());
@@ -381,9 +554,9 @@ impl BiruniAppState {
         let res = autoroute_board(&self.engine().pcb, &AutorouteOptions::default());
         if res.added_tracks.is_empty() {
             self.status_toast = if res.failed_connections == 0 {
-                "Board has 0 unrouted connections!".into()
+                "0 unrouted connections remaining".into()
             } else {
-                format!("Autorouter could not route {} connections", res.failed_connections)
+                format!("Autorouter left {} connections unrouted", res.failed_connections)
             };
             return;
         }
@@ -402,7 +575,7 @@ impl BiruniAppState {
             });
         }
         let msg = format!(
-            "Autorouted {} connections ({} open), {:.1} mm copper",
+            "Autorouted {} nets ({} open), {:.1} mm copper",
             res.routed_connections, res.failed_connections, res.total_routed_length_mm
         );
         let _ = self.engine_mut().apply(Transaction::human("Autoroute board", cmds));
@@ -412,6 +585,7 @@ impl BiruniAppState {
 
     pub fn run_fill_zones_action(&mut self) {
         let stats = fill_all_zones(&mut self.engine_mut().pcb);
+        self.engine_mut().bump_revision();
         self.refresh_checks();
         self.status_toast = format!(
             "Filled {} copper zones ({} polygons, {} isolated islands removed)",
@@ -438,7 +612,6 @@ impl BiruniAppState {
         }
     }
 
-    /// Executes or proposes a natural-language / structured prompt from the Ctrl+J Agent Bar!
     pub fn submit_agent_prompt(&mut self) {
         let prompt = self.agent_prompt.trim().to_string();
         if prompt.is_empty() {
@@ -447,7 +620,6 @@ impl BiruniAppState {
         let low = prompt.to_ascii_lowercase();
         let review = self.agent_review_mode;
 
-        // Parse common hardware engineering agent intents directly into typed Engine transactions!
         if low.contains("dnp") {
             let target_ref = self
                 .engine()
@@ -466,7 +638,7 @@ impl BiruniAppState {
                 "Biruni-Agent",
                 format!("Set {}.dnp = {}", target_ref, set_val),
                 vec![Command::PcbSetFootprintDnp {
-                    reference: target_ref.clone(),
+                    reference: target_ref,
                     dnp: set_val,
                 }],
             );
@@ -475,7 +647,10 @@ impl BiruniAppState {
             let res = autoroute_board(&self.engine().pcb, &AutorouteOptions::default());
             let tx = Transaction::agent(
                 "Biruni-Agent",
-                format!("Autoroute {} nets ({:.1} mm)", res.routed_connections, res.total_routed_length_mm),
+                format!(
+                    "Autoroute {} nets ({:.1} mm)",
+                    res.routed_connections, res.total_routed_length_mm
+                ),
                 vec![Command::PcbAddTrackBatch {
                     tracks: res.added_tracks,
                     replace_net_ids: Vec::new(),
@@ -485,7 +660,7 @@ impl BiruniAppState {
         } else if low.contains("4-layer") || low.contains("4 layer") || low.contains("7628") {
             let tx = Transaction::agent(
                 "Biruni-Agent",
-                "Upgrade stackup to 4-Layer JLCPCB 7628 Impedance Controlled",
+                "Set stackup to 4-Layer JLCPCB 7628 Impedance Controlled",
                 vec![Command::SetStackupPreset {
                     preset: "jlc7628".into(),
                 }],
@@ -502,10 +677,7 @@ impl BiruniAppState {
                 Err(e) => self.status_toast = e,
             }
         } else if low.contains("tune") {
-            let net = self
-                .selected_net
-                .clone()
-                .unwrap_or_else(|| "VCC".into());
+            let net = self.selected_net.clone().unwrap_or_else(|| "VCC".into());
             let target = self.tune_target_ps;
             let use_td = self.tune_use_time_domain;
             match tune_net(&self.engine().pcb, &net, use_td, target, 2.0, 0.8) {
@@ -541,7 +713,7 @@ impl BiruniAppState {
             self.dispatch_agent_tx(tx, review);
         } else {
             self.status_toast =
-                "Agent supports: 'mark <REF> DNP', 'autoroute', '4-layer 7628 stackup', 'stitch vias', 'tune', 'annotate', 'sync pcb'".into();
+                "Commands: 'mark <REF> DNP', 'autoroute', '4-layer 7628 stackup', 'stitch vias', 'tune', 'annotate', 'sync pcb'".into();
         }
         self.agent_prompt.clear();
     }
@@ -549,14 +721,14 @@ impl BiruniAppState {
     fn dispatch_agent_tx(&mut self, tx: Transaction, review_mode: bool) {
         if review_mode {
             let pid = self.engine_mut().propose(tx);
-            self.status_toast = format!("Proposal #{} queued for Review — Accept or Reject in Agent Bar", pid);
+            self.status_toast = format!("Queued Proposal #{} for approval", pid);
         } else {
             match self.engine_mut().apply(tx) {
                 Ok(ap) => {
                     self.refresh_checks();
-                    self.status_toast = format!("Agent applied: {}", ap.label);
+                    self.status_toast = format!("Applied: {}", ap.label);
                 }
-                Err(e) => self.status_toast = format!("Agent transaction rejected: {}", e.reason),
+                Err(e) => self.status_toast = format!("Rejected: {}", e.reason),
             }
         }
     }

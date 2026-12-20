@@ -1,14 +1,16 @@
 mod canvas;
 mod panels;
 mod state;
+mod studio3d;
 mod ui_theme;
 
 use crate::panels::{
     draw_bottom_editing_palette_and_status, draw_central_workspace,
-    draw_left_navigator_and_inspector, draw_overlays, draw_right_dock, draw_top_document_bar,
+    draw_left_navigator_and_inspector, draw_left_tool_strip, draw_overlays, draw_right_dock,
+    draw_top_document_bar,
 };
 use crate::state::{ActiveTool, BiruniAppState, PrimaryView, SplitMode};
-use crate::ui_theme::apply_biruni_theme;
+use crate::ui_theme::{apply_biruni_theme, install_workstation_fonts};
 use biruni_checks::{RuleSet, run_drc};
 use biruni_engine::{Command, Engine, Transaction};
 use biruni_render::{Appearance, RenderOptions, RenderTargetKind, save_snapshot_png};
@@ -17,6 +19,8 @@ use std::path::PathBuf;
 
 struct BiruniDesktopApp {
     state: BiruniAppState,
+    fonts_installed: bool,
+    last_title: String,
     gui_snap_out: Option<PathBuf>,
     frame_counter: u32,
     snap_requested: bool,
@@ -24,7 +28,29 @@ struct BiruniDesktopApp {
 
 impl eframe::App for BiruniDesktopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.fonts_installed {
+            install_workstation_fonts(ctx);
+            self.fonts_installed = true;
+        }
         apply_biruni_theme(ctx, self.state.appearance);
+
+        let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.25);
+        let inst_fps = (1.0 / dt).clamp(10.0, 240.0);
+        self.state.fps_smoothed = self.state.fps_smoothed * 0.88 + inst_fps * 0.12;
+
+        let dirty_mark = if self.state.engine().is_dirty() { " *" } else { "" };
+        let desired_title = format!(
+            "BiruniCAD {} — {}.kicad_pro{} [{}]",
+            biruni_engine::version(),
+            self.state.engine().project.name,
+            dirty_mark,
+            self.state.view.label()
+        );
+        if desired_title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
+            self.last_title = desired_title;
+        }
+
         handle_global_hotkeys(ctx, &mut self.state);
 
         if let Some(out_path) = &self.gui_snap_out {
@@ -55,6 +81,7 @@ impl eframe::App for BiruniDesktopApp {
 
         draw_top_document_bar(ctx, &mut self.state);
         draw_bottom_editing_palette_and_status(ctx, &mut self.state);
+        draw_left_tool_strip(ctx, &mut self.state);
         draw_left_navigator_and_inspector(ctx, &mut self.state);
         draw_right_dock(ctx, &mut self.state);
         draw_central_workspace(ctx, &mut self.state);
@@ -134,11 +161,25 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
         if i.key_pressed(Key::F5) {
             state.refresh_checks();
         }
+        if i.key_pressed(Key::F8) {
+            let _ = state.engine_mut().apply(Transaction::human(
+                "Sync Schematic to PCB",
+                vec![Command::UpdatePcbFromSchematic],
+            ));
+            state.refresh_checks();
+        }
         if i.key_pressed(Key::F9) {
             state.run_spice_action();
         }
 
         if !wants_kb {
+            if i.key_pressed(Key::Space) {
+                state.relative_origin = state.cursor_world;
+                state.status_toast = "Zeroed relative dX/dY origin".into();
+            }
+            if i.key_pressed(Key::U) {
+                state.units_mm = !state.units_mm;
+            }
             if i.key_pressed(Key::X) {
                 state.view = PrimaryView::Board;
                 state.tool = ActiveTool::RouteTrack;
@@ -148,8 +189,31 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
                 state.tool = ActiveTool::DrawWire;
             }
             if i.key_pressed(Key::V) {
-                state.view = PrimaryView::Board;
-                state.tool = ActiveTool::PlaceVia;
+                // Mid-route via drop + copper layer flip (`F.Cu <-> B.Cu`)!
+                if state.tool == ActiveTool::RouteTrack && state.pending_anchor.is_some() {
+                    let net = state.selected_net.clone().unwrap_or_default();
+                    let pt = state.cursor_world;
+                    let _ = state.engine_mut().apply(Transaction::human(
+                        "Drop via & switch layer",
+                        vec![Command::PcbAddVia {
+                            at: pt,
+                            size: 0.6,
+                            drill: 0.3,
+                            layers: ("F.Cu".into(), "B.Cu".into()),
+                            net_name: net,
+                        }],
+                    ));
+                    state.active_pcb_layer = if state.active_pcb_layer == "F.Cu" {
+                        "B.Cu".into()
+                    } else {
+                        "F.Cu".into()
+                    };
+                    state.pending_anchor = Some(pt);
+                    state.refresh_checks();
+                } else {
+                    state.view = PrimaryView::Board;
+                    state.tool = ActiveTool::PlaceVia;
+                }
             }
             if i.key_pressed(Key::Slash) {
                 state.route_posture_straight = !state.route_posture_straight;
@@ -210,18 +274,18 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    // Parse headless `--snap <out.png>`, live window `--gui-snap <out.png>`, and UI startup flags
     let mut snap_out: Option<PathBuf> = None;
     let mut gui_snap_out: Option<PathBuf> = None;
     let mut view_str = String::from("board");
     let mut split_str: Option<String> = None;
-    let mut theme_str = String::from("porcelain");
-    let mut size = (1480u32, 920u32);
+    let mut theme_str = String::from("cold"); // Default Dark CAD Workstation
+    let mut size = (1540u32, 940u32);
     let mut highlight: Option<String> = None;
     let mut run_spice = false;
     let mut open_palette = false;
     let mut palette_query = String::new();
     let mut open_agent = false;
+    let mut zoom_override: Option<f32> = None;
     let mut project_path: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -249,11 +313,12 @@ fn main() {
             }
             "--size" if i + 1 < args.len() => {
                 if let Some((w, h)) = args[i + 1].split_once('x') {
-                    size = (
-                        w.parse().unwrap_or(1480),
-                        h.parse().unwrap_or(920),
-                    );
+                    size = (w.parse().unwrap_or(1540), h.parse().unwrap_or(940));
                 }
+                i += 2;
+            }
+            "--zoom" if i + 1 < args.len() => {
+                zoom_override = args[i + 1].parse::<f32>().ok();
                 i += 2;
             }
             "--highlight" if i + 1 < args.len() => {
@@ -302,13 +367,12 @@ fn main() {
         None => Engine::default(),
     };
 
-    let appearance = if theme_str == "cold" || theme_str == "dark" {
-        Appearance::Cold
-    } else {
+    let appearance = if theme_str == "porcelain" || theme_str == "light" {
         Appearance::Porcelain
+    } else {
+        Appearance::Cold
     };
 
-    // Headless PNG snapshot mode (`birunicad --snap out.png ...`)
     if let Some(out) = snap_out {
         let kind = match view_str.as_str() {
             "schematic" | "sch" => RenderTargetKind::Schematic,
@@ -332,11 +396,18 @@ fn main() {
         return;
     }
 
+    let initial_title = format!(
+        "BiruniCAD {} — {}.kicad_pro",
+        biruni_engine::version(),
+        engine.project.name
+    );
     let native_options = eframe::NativeOptions {
+        depth_buffer: 24,
+        multisampling: 4,
         viewport: egui::ViewportBuilder::default()
-            .with_title("BiruniCAD — PCB Design, Reimagined (KiCad 9 & 10 Compatible)")
+            .with_title(&initial_title)
             .with_inner_size([size.0 as f32, size.1 as f32])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_min_inner_size([1024.0, 640.0]),
         ..Default::default()
     };
 
@@ -361,7 +432,13 @@ fn main() {
         };
     }
     if let Some(ref_name) = highlight.as_deref() {
-        state.select_and_cross_probe(ref_name, false);
+        state.select_and_cross_probe(ref_name, zoom_override.is_some());
+    }
+    if let Some(z) = zoom_override {
+        state.pcb_cam.zoom_px_per_mm = z;
+        state.pcb_cam.initialized = true;
+        state.sch_cam.zoom_px_per_mm = z;
+        state.sch_cam.initialized = true;
     }
     if run_spice {
         state.run_spice_action();
@@ -372,7 +449,7 @@ fn main() {
     }
     if open_agent {
         state.agent_bar_open = true;
-        state.agent_prompt = "Upgrade stackup to 4-layer JLCPCB 7628".into();
+        state.agent_prompt = "Set stackup to 4-layer JLCPCB 7628".into();
         state.submit_agent_prompt();
     }
 
@@ -382,6 +459,8 @@ fn main() {
         Box::new(move |_cc| {
             Ok(Box::new(BiruniDesktopApp {
                 state,
+                fonts_installed: false,
+                last_title: initial_title,
                 gui_snap_out,
                 frame_counter: 0,
                 snap_requested: false,
