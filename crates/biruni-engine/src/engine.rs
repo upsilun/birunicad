@@ -40,7 +40,21 @@ pub struct DesignDigest {
     pub dirty: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BircadBundle {
+    pub format: String,
+    pub format_version: String,
+    pub generator: String,
+    pub project_name: String,
+    pub project_json: String,
+    pub schematic_sexpr: String,
+    pub pcb_sexpr: String,
+    #[serde(default = "SimWorkbook::default_analyses")]
+    pub workbook: SimWorkbook,
+}
+
 pub struct Engine {
+    pub bircad_path: Option<PathBuf>,
     pub project: KiCadProject,
     pub schematic: Schematic,
     pub pcb: PcbBoard,
@@ -79,6 +93,7 @@ impl Engine {
             pcb: pcb.clone(),
         };
         Self {
+            bircad_path: None,
             project,
             schematic,
             pcb,
@@ -89,6 +104,81 @@ impl Engine {
             next_tx_id: 1,
             proposals: Vec::new(),
             next_proposal_id: 1,
+        }
+    }
+
+    /// Creates a clean project from a named workstation template (`blank_2layer`, `4layer_jlc7628`, `mcu_board`, `5v_regulator`).
+    pub fn new_template(name: &str, template_id: &str) -> Self {
+        match template_id {
+            "5v_regulator" => Self::new_starter_project(name),
+            "4layer_jlc7628" => {
+                let mut eng = Self::new_empty(name);
+                let _ = eng.apply(Transaction::human(
+                    "Initialize 4-Layer JLC7628 Board",
+                    vec![
+                        Command::SetStackupPreset {
+                            preset: "jlc7628".into(),
+                        },
+                        Command::PcbSetBoardOutlineRect {
+                            min: V2::new(50.0, 50.0),
+                            max: V2::new(150.0, 130.0),
+                        },
+                    ],
+                ));
+                eng.project.dirty = false;
+                eng.schematic.dirty = false;
+                eng.pcb.dirty = false;
+                eng
+            }
+            "mcu_board" => {
+                let mut eng = Self::new_empty(name);
+                let _ = eng.apply(Transaction::human(
+                    "Initialize Compact MCU Node Board",
+                    vec![
+                        Command::SetStackupPreset {
+                            preset: "jlc7628".into(),
+                        },
+                        Command::PcbSetBoardOutlineRect {
+                            min: V2::new(60.0, 60.0),
+                            max: V2::new(120.0, 100.0),
+                        },
+                    ],
+                ));
+                eng.project.dirty = false;
+                eng.schematic.dirty = false;
+                eng.pcb.dirty = false;
+                eng
+            }
+            _ => {
+                let mut eng = Self::new_empty(name);
+                let _ = eng.apply(Transaction::human(
+                    "Initialize 2-Layer 100x80mm Board",
+                    vec![Command::PcbSetBoardOutlineRect {
+                        min: V2::new(50.0, 50.0),
+                        max: V2::new(150.0, 130.0),
+                    }],
+                ));
+                eng.project.dirty = false;
+                eng.schematic.dirty = false;
+                eng.pcb.dirty = false;
+                eng
+            }
+        }
+    }
+
+    pub fn display_filename(&self) -> String {
+        if let Some(bp) = &self.bircad_path {
+            bp.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{}.bircad", self.project.name))
+        } else if let Some(pp) = &self.project.pro_path {
+            pp.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{}.kicad_pro", self.project.name))
+        } else {
+            format!("{}.bircad", self.project.name)
         }
     }
 
@@ -206,6 +296,29 @@ impl Engine {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
+        // Check native `.bircad` project file (or directory containing one) first!
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bircad"))
+        {
+            return Self::open_bircad(path);
+        }
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for e in entries.flatten() {
+                    let p = e.path();
+                    if p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("bircad"))
+                    {
+                        return Self::open_bircad(&p);
+                    }
+                }
+            }
+        }
+
         let (pro_path, sch_path, pcb_path) = resolve_project_paths(path)?;
         let project = if let Some(pp) = &pro_path {
             if pp.exists() {
@@ -253,10 +366,54 @@ impl Engine {
         };
 
         Ok(Self {
+            bircad_path: None,
             project,
             schematic,
             pcb,
             workbook: SimWorkbook::default_analyses(),
+            libraries,
+            history: vec![snap],
+            history_cursor: 0,
+            next_tx_id: 1,
+            proposals: Vec::new(),
+            next_proposal_id: 1,
+        })
+    }
+
+    pub fn open_bircad(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+        let bundle: BircadBundle = serde_json::from_str(&raw)
+            .map_err(|e| format!("Invalid .bircad project file {}: {}", path.display(), e))?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&bundle.project_name);
+        let mut project = KiCadProject::from_json_str(stem, &bundle.project_json)?;
+        project.name = stem.to_string();
+        let mut schematic = Schematic::parse(&bundle.schematic_sexpr, path.parent())?;
+        let mut pcb = PcbBoard::parse(&bundle.pcb_sexpr)?;
+        let libraries = LibraryManager::discover();
+        for (id, sym) in &libraries.builtin_symbols {
+            schematic.lib_symbols.entry(id.clone()).or_insert_with(|| sym.clone());
+        }
+        project.dirty = false;
+        schematic.dirty = false;
+        pcb.dirty = false;
+
+        let snap = EngineSnapshot {
+            label: format!("Opened {}.bircad", project.name),
+            author: Author::Human,
+            project: project.clone(),
+            schematic: schematic.clone(),
+            pcb: pcb.clone(),
+        };
+        Ok(Self {
+            bircad_path: Some(path.to_path_buf()),
+            project,
+            schematic,
+            pcb,
+            workbook: bundle.workbook,
             libraries,
             history: vec![snap],
             history_cursor: 0,
@@ -284,6 +441,10 @@ impl Engine {
     }
 
     pub fn save(&mut self) -> Result<Vec<PathBuf>, String> {
+        if let Some(bp) = self.bircad_path.clone() {
+            let saved = self.save_as_bircad(&bp)?;
+            return Ok(vec![saved]);
+        }
         let mut written = Vec::new();
         if let Some(pp) = &self.project.pro_path {
             if self.project.dirty || !pp.exists() {
@@ -315,6 +476,7 @@ impl Engine {
 
     pub fn save_as_dir(&mut self, dir: &Path, name: &str) -> Result<Vec<PathBuf>, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        self.bircad_path = None;
         self.project.name = name.to_string();
         self.project.pro_path = Some(dir.join(format!("{}.kicad_pro", name)));
         self.project.dirty = true;
@@ -323,6 +485,45 @@ impl Engine {
         self.pcb.path = Some(dir.join(format!("{}.kicad_pcb", name)));
         self.pcb.dirty = true;
         self.save()
+    }
+
+    /// Saves the entire project (settings, variants, schematic, PCB, and SPICE workbook) into a single native `.bircad` file.
+    pub fn save_as_bircad(&mut self, path: &Path) -> Result<PathBuf, String> {
+        let mut target = path.to_path_buf();
+        if target
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("bircad"))
+        {
+            target.set_extension("bircad");
+        }
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(stem) = target.file_stem().and_then(|s| s.to_str()) {
+            self.project.name = stem.to_string();
+        }
+        let bundle = BircadBundle {
+            format: "BiruniCAD-Project".to_string(),
+            format_version: "1.0".to_string(),
+            generator: format!("BiruniCAD {}", crate::version()),
+            project_name: self.project.name.clone(),
+            project_json: self.project.to_json_string()?,
+            schematic_sexpr: self.schematic.to_sexpr_string(),
+            pcb_sexpr: self.pcb.to_sexpr_string(),
+            workbook: self.workbook.clone(),
+        };
+        let encoded = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+        std::fs::write(&target, encoded)
+            .map_err(|e| format!("Failed saving {}: {}", target.display(), e))?;
+
+        self.bircad_path = Some(target.clone());
+        self.project.dirty = false;
+        self.schematic.dirty = false;
+        self.pcb.dirty = false;
+        Ok(target)
     }
 
     pub fn is_dirty(&self) -> bool {

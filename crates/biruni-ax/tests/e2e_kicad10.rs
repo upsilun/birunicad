@@ -121,5 +121,14 @@ fn kicad10_variants_csv_pins_time_domain_tuning_and_spice() {
     let search = execute_unified_search(&mut eng, "U1", "parts");
     assert_eq!(search["parts"].as_array().unwrap().len(), 1);
 
+    // 6. Native `.bircad` single-file project round-trip
+    let tmp_bircad = std::env::temp_dir().join("biruni_test_roundtrip.bircad");
+    let saved_path = eng.save_as_bircad(&tmp_bircad).expect("saves .bircad project");
+    let reopened = Engine::open(&saved_path).expect("reopens .bircad project");
+    assert_eq!(reopened.display_filename(), "biruni_test_roundtrip.bircad");
+    assert_eq!(reopened.schematic.symbols.len(), eng.schematic.symbols.len());
+    assert_eq!(reopened.pcb.footprints.len(), eng.pcb.footprints.len());
+    let _ = std::fs::remove_file(&saved_path);
+
     assert!(eng.undo().is_some());
 }

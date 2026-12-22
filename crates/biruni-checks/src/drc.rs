@@ -1,7 +1,7 @@
 use crate::rules::{ConstraintKind, RuleSet, Severity, wildcard_match};
 use biruni_engine::command::Command;
-use biruni_engine::geom::{V2, point_to_segment_dist, segment_to_segment_dist};
-use biruni_engine::pcb::{PadKind, PcbBoard};
+use biruni_engine::geom::{V2, point_in_polygon, point_to_segment_dist, segment_to_segment_dist};
+use biruni_engine::pcb::{PadKind, PadShape, PcbBoard};
 use biruni_engine::project::KiCadProject;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -228,7 +228,12 @@ pub fn run_drc(pcb: &PcbBoard, project: &KiCadProject, rules: &RuleSet) -> DrcRe
             if pad.net_id == 0 {
                 continue;
             }
-            let pad_radius = pad.size.x.min(pad.size.y) * 0.5;
+            let pad_polys = if pad.shape == PadShape::Circle {
+                Vec::new()
+            } else {
+                fp.pad_world_polygons(pad, 0.0)
+            };
+            let pad_radius = pad.size.x.max(pad.size.y) * 0.5;
             for t in &pcb.tracks {
                 if t.net_id == 0 || t.net_id == pad.net_id {
                     continue;
@@ -236,14 +241,33 @@ pub fn run_drc(pcb: &PcbBoard, project: &KiCadProject, rules: &RuleSet) -> DrcRe
                 if !pad.matches_copper_layer(&t.layer, fp.is_back()) {
                     continue;
                 }
-                if (t.start.x.min(t.end.x) - ppos.x) > 3.0
-                    || (ppos.x - t.start.x.max(t.end.x)) > 3.0
-                    || (t.start.y.min(t.end.y) - ppos.y) > 3.0
-                    || (ppos.y - t.start.y.max(t.end.y)) > 3.0
+                if (t.start.x.min(t.end.x) - ppos.x) > 3.5
+                    || (ppos.x - t.start.x.max(t.end.x)) > 3.5
+                    || (t.start.y.min(t.end.y) - ppos.y) > 3.5
+                    || (ppos.y - t.start.y.max(t.end.y)) > 3.5
                 {
                     continue;
                 }
-                let d = point_to_segment_dist(ppos, t.start, t.end) - pad_radius - 0.5 * t.width;
+                let d = if pad.shape == PadShape::Circle || pad_polys.is_empty() {
+                    point_to_segment_dist(ppos, t.start, t.end) - pad_radius - 0.5 * t.width
+                } else {
+                    let mut min_poly_d = f64::INFINITY;
+                    for poly in &pad_polys {
+                        if poly.len() >= 3 && (point_in_polygon(t.start, poly) || point_in_polygon(t.end, poly)) {
+                            min_poly_d = -0.5 * t.width;
+                            break;
+                        }
+                        for k in 0..poly.len() {
+                            let e0 = poly[k];
+                            let e1 = poly[(k + 1) % poly.len()];
+                            let ed = segment_to_segment_dist(e0, e1, t.start, t.end) - 0.5 * t.width;
+                            if ed < min_poly_d {
+                                min_poly_d = ed;
+                            }
+                        }
+                    }
+                    min_poly_d
+                };
                 let req = rules.required_clearance(&t.layer, &pad.net_name, pcb.net_name(t.net_id));
                 if d + 1e-3 < req {
                     violations.push(CheckViolation {

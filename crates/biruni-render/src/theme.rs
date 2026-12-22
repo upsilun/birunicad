@@ -117,18 +117,18 @@ impl LayerPalette {
     pub fn layer_color(self, layer: &str, appearance: Appearance) -> Rgba {
         match self {
             Self::Biruni => match layer {
-                "F.Cu" => Rgba::rgb(203, 83, 67),     // #cb5343 Kelvin top copper
-                "B.Cu" => Rgba::rgb(66, 124, 219),    // #427cdb Kelvin bottom copper
-                "In1.Cu" => Rgba::rgb(184, 134, 45),
-                "In2.Cu" => Rgba::rgb(52, 148, 126),
+                "F.Cu" => Rgba::rgb(226, 74, 59),     // Vibrant CAD Top Copper Red
+                "B.Cu" => Rgba::rgb(59, 130, 246),    // Vibrant CAD Bottom Copper Blue
+                "In1.Cu" => Rgba::rgb(217, 155, 38),
+                "In2.Cu" => Rgba::rgb(34, 184, 148),
                 "F.SilkS" => {
                     if appearance == Appearance::Porcelain {
-                        Rgba::rgb(48, 46, 42)
+                        Rgba::rgb(15, 118, 110)
                     } else {
-                        Rgba::rgb(236, 234, 228)
+                        Rgba::rgb(245, 234, 172) // Warm PCB Silkscreen Legend Ivory
                     }
                 }
-                "B.SilkS" => Rgba::rgb(148, 92, 168),
+                "B.SilkS" => Rgba::rgb(212, 116, 236),
                 "F.Mask" => Rgba::rgba(46, 125, 91, 160),
                 "B.Mask" => Rgba::rgba(58, 102, 168, 160),
                 "F.Paste" | "B.Paste" => Rgba::rgba(168, 168, 174, 180),

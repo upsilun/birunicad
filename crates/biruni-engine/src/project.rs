@@ -352,17 +352,23 @@ impl KiCadProject {
     pub fn load(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("Invalid .kicad_pro JSON in {}: {}", path.display(), e))?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("project")
             .to_string();
+        let mut proj = Self::from_json_str(&name, &text)?;
+        proj.pro_path = Some(path.to_path_buf());
+        Ok(proj)
+    }
+
+    pub fn from_json_str(name: &str, text: &str) -> Result<Self, String> {
+        let val: Value = serde_json::from_str(text)
+            .map_err(|e| format!("Invalid project JSON in {}: {}", name, e))?;
 
         let mut proj = Self {
-            name,
-            pro_path: Some(path.to_path_buf()),
+            name: name.to_string(),
+            pro_path: None,
             raw_json: val.clone(),
             dirty: false,
             ..Self::default()

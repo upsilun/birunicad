@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 #[command(
     name = "biruni",
     version,
-    about = "BiruniCAD CLI & MCP Server — Open-source Rust EDA for KiCad 9 & 10 projects"
+    about = "BiruniCAD CLI & MCP Server — Open-source Rust EDA (.bircad & KiCad 9/10 compatible)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,6 +30,17 @@ struct Cli {
 enum TopCommand {
     /// Print BiruniCAD version
     Version,
+    /// Create a new native BiruniCAD (.bircad) project from a board template
+    New {
+        output: PathBuf,
+        #[arg(long, default_value = "blank_2layer")]
+        template: String,
+    },
+    /// Convert between KiCad (.kicad_pro) and native BiruniCAD (.bircad) project formats
+    Convert {
+        input: PathBuf,
+        output: PathBuf,
+    },
     /// PCB checks, routing, zone fill, tuning, rendering, diff, and manufacturing exports
     Pcb {
         #[command(subcommand)]
@@ -291,6 +302,41 @@ fn run() -> Result<(), String> {
     match cli.command {
         TopCommand::Version => {
             println!("{}", biruni_engine::version());
+        }
+        TopCommand::New { output, template } => {
+            let stem = output
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("new_board")
+                .to_string();
+            let mut eng = Engine::new_template(&stem, &template);
+            let saved = eng.save_as_bircad(&output)?;
+            println!("Created BiruniCAD project {}", saved.display());
+        }
+        TopCommand::Convert { input, output } => {
+            let mut eng = Engine::open(&input)?;
+            if output
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("bircad"))
+            {
+                let saved = eng.save_as_bircad(&output)?;
+                println!("Saved native .bircad bundle to {}", saved.display());
+            } else {
+                let dir = if output.extension().is_some() {
+                    output.parent().unwrap_or(Path::new(".")).to_path_buf()
+                } else {
+                    output.clone()
+                };
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let name = eng.project.name.clone();
+                eng.bircad_path = None;
+                eng.project.pro_path = Some(dir.join(format!("{}.kicad_pro", name)));
+                eng.schematic.path = Some(dir.join(format!("{}.kicad_sch", name)));
+                eng.pcb.path = Some(dir.join(format!("{}.kicad_pcb", name)));
+                let files = eng.save()?;
+                println!("Exported {} KiCad 10 files to {}", files.len(), dir.display());
+            }
         }
         TopCommand::Mcp { full_tools, project } => {
             run_mcp_stdio_server(project, full_tools)?;

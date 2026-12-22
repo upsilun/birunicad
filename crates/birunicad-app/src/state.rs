@@ -1,9 +1,10 @@
+use crate::icons::CadIcon;
 use crate::studio3d::{GpuVertex3D, build_pcb_3d_scene_vertices};
 use biruni_ax::{
     run_blender_bridge, run_fab_bundle_plugin, run_lcsc_import, run_panelizer, run_via_stitching,
 };
 use biruni_checks::{DrcReport, ErcReport, GraphicalRule, RuleSet, run_drc, run_erc};
-use biruni_engine::geom::{BBox, V2, triangulate_polygon};
+use biruni_engine::geom::{BBox, V2, triangulate_zone_even_odd};
 use biruni_engine::library::LibraryHit;
 use biruni_engine::pcb::RatsnestLine;
 use biruni_engine::sch::LabelKind;
@@ -15,13 +16,15 @@ use biruni_fab::{
 use biruni_render::{Appearance, LayerPalette};
 use biruni_router::{AutorouteOptions, autoroute_board, fill_all_zones, tune_net};
 use biruni_sim::{SimResult, run_simulation};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryView {
+    Home,
     Schematic,
     Board,
     Studio3D,
@@ -31,7 +34,7 @@ pub enum PrimaryView {
 }
 
 impl PrimaryView {
-    pub const ALL: [PrimaryView; 6] = [
+    pub const WORKSPACE_VIEWS: [PrimaryView; 6] = [
         Self::Schematic,
         Self::Board,
         Self::Studio3D,
@@ -42,12 +45,25 @@ impl PrimaryView {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Schematic => "SCHEMATIC",
-            Self::Board => "PCB LAYOUT",
-            Self::Studio3D => "3D VIEWER",
-            Self::Gerber => "GERBER CAM",
-            Self::Libraries => "LIBRARIES",
-            Self::Assembly => "BOM / ASSEMBLY",
+            Self::Home => "Home",
+            Self::Schematic => "Schematic",
+            Self::Board => "PCB Layout",
+            Self::Studio3D => "3D Viewer",
+            Self::Gerber => "Gerber CAM",
+            Self::Libraries => "Libraries",
+            Self::Assembly => "BOM / Assembly",
+        }
+    }
+
+    pub fn icon(self) -> CadIcon {
+        match self {
+            Self::Home => CadIcon::Home,
+            Self::Schematic => CadIcon::Schematic,
+            Self::Board => CadIcon::PcbBoard,
+            Self::Studio3D => CadIcon::View3D,
+            Self::Gerber => CadIcon::GerberCam,
+            Self::Libraries => CadIcon::Libraries,
+            Self::Assembly => CadIcon::BomAssembly,
         }
     }
 }
@@ -60,9 +76,38 @@ pub enum SplitMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilkDisplayMode {
+    TopOnly,
+    BottomOnly,
+    Both,
+    Hidden,
+}
+
+impl SilkDisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopOnly => "Silk: Top",
+            Self::BottomOnly => "Silk: Bot",
+            Self::Both => "Silk: Both",
+            Self::Hidden => "Silk: Off",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::TopOnly => Self::Both,
+            Self::Both => Self::BottomOnly,
+            Self::BottomOnly => Self::Hidden,
+            Self::Hidden => Self::TopOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTool {
     Select,
     Lasso,
+    Measure,
     PlaceSymbol,
     DrawWire,
     DrawBus,
@@ -73,40 +118,64 @@ pub enum ActiveTool {
     TuneTrack,
     PlaceVia,
     DrawZone,
+    AddSilkText,
 }
 
 impl ActiveTool {
-    pub fn short_code(self) -> &'static str {
+    pub fn icon(self) -> CadIcon {
         match self {
-            Self::Select => "SEL",
-            Self::Lasso => "LAS",
-            Self::PlaceSymbol => "SYM",
-            Self::DrawWire => "WIR",
-            Self::DrawBus => "BUS",
-            Self::PlaceLabel => "LBL",
-            Self::PlaceNoConnect => "N/C",
-            Self::RouteTrack => "TRK",
-            Self::RouteDiffPair => "DIF",
-            Self::TuneTrack => "TUN",
-            Self::PlaceVia => "VIA",
-            Self::DrawZone => "ZON",
+            Self::Select => CadIcon::Select,
+            Self::Lasso => CadIcon::Lasso,
+            Self::Measure => CadIcon::Measure,
+            Self::PlaceSymbol => CadIcon::PlaceSymbol,
+            Self::DrawWire => CadIcon::DrawWire,
+            Self::DrawBus => CadIcon::DrawBus,
+            Self::PlaceLabel => CadIcon::NetLabel,
+            Self::PlaceNoConnect => CadIcon::NoConnect,
+            Self::RouteTrack => CadIcon::RouteTrack,
+            Self::RouteDiffPair => CadIcon::DiffPair,
+            Self::TuneTrack => CadIcon::TuneDelay,
+            Self::PlaceVia => CadIcon::PlaceVia,
+            Self::DrawZone => CadIcon::CopperZone,
+            Self::AddSilkText => CadIcon::SilkText,
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn short_label(self) -> &'static str {
         match self {
-            Self::Select => "Select [Esc]",
-            Self::Lasso => "Freeform Lasso",
-            Self::PlaceSymbol => "Place Symbol [A]",
-            Self::DrawWire => "Draw Wire [W]",
-            Self::DrawBus => "Draw Bus [B]",
-            Self::PlaceLabel => "Net Label [L]",
-            Self::PlaceNoConnect => "No-Connect [Q]",
-            Self::RouteTrack => "Route 45° Track [X]",
-            Self::RouteDiffPair => "Route Diff Pair [6]",
-            Self::TuneTrack => "Delay Tune [7]",
-            Self::PlaceVia => "Place Via [V]",
-            Self::DrawZone => "Copper Zone",
+            Self::Select => "Select",
+            Self::Lasso => "Lasso",
+            Self::Measure => "Ruler",
+            Self::PlaceSymbol => "Symbol",
+            Self::DrawWire => "Wire",
+            Self::DrawBus => "Bus",
+            Self::PlaceLabel => "Label",
+            Self::PlaceNoConnect => "NoConn",
+            Self::RouteTrack => "Route",
+            Self::RouteDiffPair => "DiffPair",
+            Self::TuneTrack => "Tune",
+            Self::PlaceVia => "Via",
+            Self::DrawZone => "Zone",
+            Self::AddSilkText => "SilkTxt",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Select => "Select & Move Footprints, Tracks, or Vias [Esc]",
+            Self::Lasso => "Freeform Polygon Lasso Selection",
+            Self::Measure => "Point-to-Point Distance & Angle Caliper [M]",
+            Self::PlaceSymbol => "Place Schematic Component Symbol [A]",
+            Self::DrawWire => "Draw Orthogonal Electrical Wire [W]",
+            Self::DrawBus => "Draw Multi-Signal Bus [B]",
+            Self::PlaceLabel => "Place Net / Global Label [L]",
+            Self::PlaceNoConnect => "Place Unconnected Pin Flag [Q]",
+            Self::RouteTrack => "Interactive 45° Walk-Around Copper Router [X] (Right-Click finishes trace, V switches layer)",
+            Self::RouteDiffPair => "Coupled Differential Pair Router [6]",
+            Self::TuneTrack => "Time-Domain (ps) Serpentine Delay Tuner [7]",
+            Self::PlaceVia => "Place Plated Through-Hole Via [V]",
+            Self::DrawZone => "Draw Filled Copper Zone Polygon",
+            Self::AddSilkText => "Place Printed Silkscreen Legend Text [T]",
         }
     }
 }
@@ -129,7 +198,7 @@ pub struct Camera2D {
 impl Default for Camera2D {
     fn default() -> Self {
         Self {
-            center: V2::new(110.0, 90.0),
+            center: V2::new(100.0, 90.0),
             zoom_px_per_mm: 7.0,
             initialized: false,
         }
@@ -144,14 +213,28 @@ pub struct CachedZoneMesh {
     pub tris: Vec<[u32; 3]>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentProjectEntry {
+    pub name: String,
+    pub path: String,
+    pub format: String,
+}
+
 pub struct BiruniAppState {
     pub tabs: Vec<Engine>,
     pub active_tab: usize,
+    pub has_open_project: bool,
     pub view: PrimaryView,
     pub split_mode: SplitMode,
     pub tool: ActiveTool,
     pub appearance: Appearance,
     pub layer_palette: LayerPalette,
+
+    // Welcome Home / New `.bircad` Project Wizard & Recent Projects
+    pub recent_projects: Vec<RecentProjectEntry>,
+    pub new_project_name: String,
+    pub new_project_folder: String,
+    pub new_project_template: String,
 
     pub sch_cam: Camera2D,
     pub pcb_cam: Camera2D,
@@ -159,12 +242,15 @@ pub struct BiruniAppState {
     pub cam_3d_yaw: f64,
     pub cam_3d_pitch: f64,
     pub cam_3d_zoom: f64,
-    pub cam_3d_pan: V2,
+    pub cam_3d_target: [f32; 3],
 
     pub active_subsheet: Option<usize>,
 
     pub active_pcb_layer: String,
     pub hidden_layers: BTreeSet<String>,
+    pub focus_active_layer: bool,
+    pub silk_mode: SilkDisplayMode,
+    pub silk_draft_text: String,
     pub show_ratsnest: bool,
     pub show_hop_overs: bool,
     pub show_zone_fills: bool,
@@ -174,12 +260,16 @@ pub struct BiruniAppState {
     pub route_width_mm: f64,
     pub route_posture_straight: bool,
 
-    // Cross-probed selection & CAD relative origin (`Space` key)
+    // Cross-probed selection (footprints, tracks, vias) & CAD relative origin
     pub selected_refs: BTreeSet<String>,
+    pub selected_track_uuid: Option<String>,
+    pub selected_via_uuid: Option<String>,
     pub selected_net: Option<String>,
     pub hovered_net: Option<String>,
     pub cursor_world: V2,
     pub relative_origin: V2,
+    pub measure_start: Option<V2>,
+    pub measure_end: Option<V2>,
     pub fps_smoothed: f32,
 
     // Interactive drawing in-progress state
@@ -194,7 +284,7 @@ pub struct BiruniAppState {
     pub place_label_kind: LabelKind,
     pub place_local_power: bool,
 
-    // Checks, Rules, Simulation
+    // Docks, Checks, Rules, Simulation
     pub left_dock_open: bool,
     pub right_dock_open: bool,
     pub right_dock_tab: RightDockTab,
@@ -206,7 +296,7 @@ pub struct BiruniAppState {
     pub spice_command: String,
     pub last_sim_result: Option<SimResult>,
 
-    // Library Editor & CSV Pin Table state (with zero-disk-stall caches!)
+    // Library Editor & CSV Pin Table state
     pub lib_search_query: String,
     pub selected_lib_symbol_id: String,
     pub csv_pin_buffer: String,
@@ -259,25 +349,45 @@ pub struct BiruniAppState {
 }
 
 impl BiruniAppState {
-    pub fn new(initial_engine: Engine) -> Self {
+    pub fn new(initial_engine: Option<Engine>) -> Self {
+        let has_open_project = initial_engine.is_some();
+        let first_eng = initial_engine.unwrap_or_else(|| Engine::new_template("untitled_board", "blank_2layer"));
+
+        let default_projects_dir = if Path::new("K:/birunicad-build").exists() {
+            "K:\\birunicad-build\\projects".to_string()
+        } else {
+            std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .map(|h| PathBuf::from(h).join("BiruniCAD_Projects").to_string_lossy().to_string())
+                .unwrap_or_else(|_| ".".to_string())
+        };
+
         let mut s = Self {
-            tabs: vec![initial_engine],
+            tabs: vec![first_eng],
             active_tab: 0,
-            view: PrimaryView::Board,
+            has_open_project,
+            view: if has_open_project { PrimaryView::Board } else { PrimaryView::Home },
             split_mode: SplitMode::Single,
             tool: ActiveTool::Select,
-            appearance: Appearance::Cold, // Industrial Dark Slate CAD Workstation default
+            appearance: Appearance::Cold,
             layer_palette: LayerPalette::Biruni,
+            recent_projects: load_recent_projects(),
+            new_project_name: "power_controller".into(),
+            new_project_folder: default_projects_dir,
+            new_project_template: "blank_2layer".into(),
             sch_cam: Camera2D::default(),
             pcb_cam: Camera2D::default(),
             gerber_cam: Camera2D::default(),
-            cam_3d_yaw: -32.0,
-            cam_3d_pitch: 46.0,
-            cam_3d_zoom: 1.08,
-            cam_3d_pan: V2::ZERO,
+            cam_3d_yaw: -28.0,
+            cam_3d_pitch: 48.0,
+            cam_3d_zoom: 1.12,
+            cam_3d_target: [0.0, 0.0, 0.8],
             active_subsheet: None,
             active_pcb_layer: "F.Cu".into(),
-            hidden_layers: BTreeSet::new(),
+            hidden_layers: default_clutter_hidden_layers(),
+            focus_active_layer: false,
+            silk_mode: SilkDisplayMode::TopOnly,
+            silk_draft_text: "REV 1.0".into(),
             show_ratsnest: true,
             show_hop_overs: true,
             show_zone_fills: true,
@@ -287,10 +397,14 @@ impl BiruniAppState {
             route_width_mm: 0.25,
             route_posture_straight: true,
             selected_refs: BTreeSet::new(),
+            selected_track_uuid: None,
+            selected_via_uuid: None,
             selected_net: None,
             hovered_net: None,
             cursor_world: V2::ZERO,
             relative_origin: V2::ZERO,
+            measure_start: None,
+            measure_end: None,
             fps_smoothed: 144.0,
             pending_anchor: None,
             zone_draft_pts: Vec::new(),
@@ -348,6 +462,12 @@ impl BiruniAppState {
             tune_use_time_domain: true,
             status_toast: "Ready".into(),
         };
+        s.apply_silk_mode();
+        if has_open_project {
+            if let Some(p) = s.engine().bircad_path.clone().or_else(|| s.engine().project.pro_path.clone()) {
+                s.record_recent_project(&p);
+            }
+        }
         s.refresh_checks();
         s.refresh_csv_buffer();
         s.ensure_pcb_caches();
@@ -362,7 +482,183 @@ impl BiruniAppState {
         &mut self.tabs[self.active_tab]
     }
 
-    /// Ensures ratsnest airwires and non-convex copper zone triangulations are computed ONLY once per PCB revision!
+    pub fn apply_silk_mode(&mut self) {
+        match self.silk_mode {
+            SilkDisplayMode::TopOnly => {
+                self.hidden_layers.remove("F.SilkS");
+                self.hidden_layers.insert("B.SilkS".into());
+            }
+            SilkDisplayMode::BottomOnly => {
+                self.hidden_layers.insert("F.SilkS".into());
+                self.hidden_layers.remove("B.SilkS");
+            }
+            SilkDisplayMode::Both => {
+                self.hidden_layers.remove("F.SilkS");
+                self.hidden_layers.remove("B.SilkS");
+            }
+            SilkDisplayMode::Hidden => {
+                self.hidden_layers.insert("F.SilkS".into());
+                self.hidden_layers.insert("B.SilkS".into());
+            }
+        }
+    }
+
+    pub fn apply_layer_preset(&mut self, preset: &str) {
+        match preset {
+            "standard" => {
+                self.hidden_layers = default_clutter_hidden_layers();
+                self.silk_mode = SilkDisplayMode::TopOnly;
+                self.apply_silk_mode();
+            }
+            "copper_only" => {
+                for l in self.engine().pcb.layers.iter().map(|x| x.name.clone()).collect::<Vec<_>>() {
+                    if l.ends_with(".Cu") || l == "Edge.Cuts" {
+                        self.hidden_layers.remove(&l);
+                    } else {
+                        self.hidden_layers.insert(l);
+                    }
+                }
+            }
+            "top_side" => {
+                self.hidden_layers = default_clutter_hidden_layers();
+                self.hidden_layers.insert("B.Cu".into());
+                self.active_pcb_layer = "F.Cu".into();
+                self.silk_mode = SilkDisplayMode::TopOnly;
+                self.apply_silk_mode();
+            }
+            "bottom_side" => {
+                self.hidden_layers = default_clutter_hidden_layers();
+                self.hidden_layers.insert("F.Cu".into());
+                self.active_pcb_layer = "B.Cu".into();
+                self.silk_mode = SilkDisplayMode::BottomOnly;
+                self.apply_silk_mode();
+            }
+            "all" => {
+                self.hidden_layers.clear();
+                self.silk_mode = SilkDisplayMode::Both;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn open_project_file(&mut self, path: &Path) -> Result<(), String> {
+        let eng = Engine::open(path)?;
+        if !self.has_open_project && self.tabs.len() == 1 && !self.tabs[0].is_dirty() {
+            self.tabs[0] = eng;
+            self.active_tab = 0;
+        } else {
+            self.tabs.push(eng);
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.has_open_project = true;
+        self.view = PrimaryView::Board;
+        self.active_subsheet = None;
+        self.sch_cam.initialized = false;
+        self.pcb_cam.initialized = false;
+        self.gerber_cam.initialized = false;
+        self.cam_3d_target = [0.0, 0.0, 0.8];
+        self.cam_3d_zoom = 1.12;
+        self.cached_gerbers.clear();
+        self.record_recent_project(path);
+        self.refresh_checks();
+        self.status_toast = format!("Opened {}", path.display());
+        Ok(())
+    }
+
+    pub fn create_new_bircad_project(&mut self) -> Result<PathBuf, String> {
+        let clean_name: String = self
+            .new_project_name
+            .trim()
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let proj_name = if clean_name.is_empty() {
+            "new_board".to_string()
+        } else {
+            clean_name
+        };
+        let proj_dir = PathBuf::from(&self.new_project_folder).join(&proj_name);
+        std::fs::create_dir_all(&proj_dir).map_err(|e| e.to_string())?;
+        let bircad_file = proj_dir.join(format!("{}.bircad", proj_name));
+
+        let mut eng = Engine::new_template(&proj_name, &self.new_project_template);
+        let saved = eng.save_as_bircad(&bircad_file)?;
+
+        if !self.has_open_project && self.tabs.len() == 1 && !self.tabs[0].is_dirty() {
+            self.tabs[0] = eng;
+            self.active_tab = 0;
+        } else {
+            self.tabs.push(eng);
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.has_open_project = true;
+        self.view = PrimaryView::Board;
+        self.sch_cam.initialized = false;
+        self.pcb_cam.initialized = false;
+        self.gerber_cam.initialized = false;
+        self.cached_gerbers.clear();
+        self.record_recent_project(&saved);
+        self.refresh_checks();
+        self.status_toast = format!("Created {}", saved.display());
+        Ok(saved)
+    }
+
+    pub fn save_current_project(&mut self) {
+        if self.engine().bircad_path.is_some() || self.engine().project.pro_path.is_some() {
+            match self.engine_mut().save() {
+                Ok(files) => {
+                    if let Some(first) = files.first().cloned() {
+                        self.record_recent_project(&first);
+                        self.status_toast = format!("Saved {}", first.display());
+                    }
+                }
+                Err(e) => self.status_toast = e,
+            }
+        } else if let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(format!("{}.bircad", self.engine().project.name))
+            .add_filter("BiruniCAD Project (.bircad)", &["bircad"])
+            .save_file()
+        {
+            match self.engine_mut().save_as_bircad(&dest) {
+                Ok(saved) => {
+                    self.record_recent_project(&saved);
+                    self.status_toast = format!("Saved {}", saved.display());
+                }
+                Err(e) => self.status_toast = e,
+            }
+        }
+    }
+
+    pub fn record_recent_project(&mut self, path: &Path) {
+        let p_str = path.to_string_lossy().to_string();
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Project")
+            .to_string();
+        let fmt = if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("bircad"))
+        {
+            ".bircad".to_string()
+        } else {
+            ".kicad_pro".to_string()
+        };
+        self.recent_projects.retain(|r| r.path != p_str);
+        self.recent_projects.insert(
+            0,
+            RecentProjectEntry {
+                name,
+                path: p_str,
+                format: fmt,
+            },
+        );
+        self.recent_projects.truncate(12);
+        save_recent_projects(&self.recent_projects);
+    }
+
+    /// Overlap-free Even-Odd Scanline Copper Zone Mesh Cache (ZERO diagonal streaks across pads/holes!).
     pub fn ensure_pcb_caches(&mut self) {
         let key = (self.active_tab, self.engine().revision());
         if self.cached_pcb_key == key {
@@ -381,12 +677,12 @@ impl BiruniAppState {
                     for &p in &fp.pts {
                         bb.include(p);
                     }
-                    let tris = triangulate_polygon(&fp.pts);
+                    let (verts, tris) = triangulate_zone_even_odd(&fp.pts);
                     if !tris.is_empty() {
                         meshes.push(CachedZoneMesh {
                             layer: fp.layer.clone(),
                             bbox: bb,
-                            pts: fp.pts.clone(),
+                            pts: verts,
                             tris,
                         });
                     }
@@ -397,7 +693,6 @@ impl BiruniAppState {
         self.cached_pcb_key = key;
     }
 
-    /// Ensures schematic wire hop-over intersections are computed ONLY once per schematic revision/subsheet!
     pub fn ensure_sch_caches(&mut self) {
         let key = (self.active_tab, self.engine().revision(), self.active_subsheet);
         if self.cached_sch_key == key {
@@ -416,7 +711,6 @@ impl BiruniAppState {
         self.cached_sch_key = key;
     }
 
-    /// Ensures 3D VRML + PCB triangle vertex buffer is built ONLY when board revision, mask finish, or selection changes!
     pub fn ensure_3d_mesh_cache(&mut self) {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.active_tab.hash(&mut hasher);
@@ -448,29 +742,22 @@ impl BiruniAppState {
         }
     }
 
-    pub fn demo_copies_dir() -> PathBuf {
-        if let Ok(env_dir) = std::env::var("BIRUNI_WORK_DIR") {
-            return PathBuf::from(env_dir).join("demo-copies");
-        }
-        let k_build = PathBuf::from("K:/birunicad-build");
-        if k_build.exists() {
-            return k_build.join("demo-copies");
-        }
-        std::env::temp_dir().join("birunicad").join("demo-copies")
-    }
-
     pub fn work_output_dir(&self) -> PathBuf {
         if let Ok(env_dir) = std::env::var("BIRUNI_WORK_DIR") {
             return PathBuf::from(env_dir);
+        }
+        if let Some(bp) = &self.engine().bircad_path {
+            if let Some(parent) = bp.parent() {
+                return parent.join("exports");
+            }
         }
         if let Some(p) = &self.engine().project.pro_path {
             if let Some(parent) = p.parent() {
                 return parent.join("biruni-exports");
             }
         }
-        let k_build = PathBuf::from("K:/birunicad-build/exports");
         if PathBuf::from("K:/birunicad-build").exists() {
-            return k_build;
+            return PathBuf::from("K:/birunicad-build/exports");
         }
         std::env::temp_dir().join("birunicad").join("exports")
     }
@@ -526,6 +813,8 @@ impl BiruniAppState {
 
     pub fn select_and_cross_probe(&mut self, reference: &str, fly_camera: bool) {
         self.selected_refs.clear();
+        self.selected_track_uuid = None;
+        self.selected_via_uuid = None;
         self.selected_refs.insert(reference.to_string());
         if fly_camera {
             let eng = &self.tabs[self.active_tab];
@@ -533,12 +822,7 @@ impl BiruniAppState {
                 self.pcb_cam.center = fp.at;
                 self.pcb_cam.initialized = true;
             }
-            if let Some(sym) = eng
-                .schematic
-                .symbols
-                .iter()
-                .find(|s| s.reference() == reference)
-            {
+            if let Some(sym) = eng.schematic.symbols.iter().find(|s| s.reference() == reference) {
                 self.sch_cam.center = sym.at;
                 self.sch_cam.initialized = true;
             }
@@ -626,10 +910,7 @@ impl BiruniAppState {
                 .pcb
                 .footprints
                 .iter()
-                .find(|f| {
-                    low.split_whitespace()
-                        .any(|w| w.eq_ignore_ascii_case(&f.reference))
-                })
+                .find(|f| low.split_whitespace().any(|w| w.eq_ignore_ascii_case(&f.reference)))
                 .map(|f| f.reference.clone())
                 .or_else(|| self.selected_refs.iter().next().cloned())
                 .unwrap_or_else(|| "U1".into());
@@ -791,5 +1072,60 @@ impl BiruniAppState {
             }
             _ => {}
         }
+    }
+}
+
+/// Hides mechanical/fab/courtyard clutter by default so Copper + Silkscreen + Edge.Cuts are 100% legible.
+fn default_clutter_hidden_layers() -> BTreeSet<String> {
+    [
+        "F.Adhes",
+        "B.Adhes",
+        "F.Paste",
+        "B.Paste",
+        "F.Mask",
+        "B.Mask",
+        "Dwgs.User",
+        "Cmts.User",
+        "Eco1.User",
+        "Eco2.User",
+        "Margin",
+        "F.CrtYd",
+        "B.CrtYd",
+        "F.Fab",
+        "B.Fab",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn recent_projects_file() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        PathBuf::from(appdata).join("BiruniCAD").join("recent_projects.json")
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".config").join("birunicad").join("recent_projects.json")
+    } else {
+        std::env::temp_dir().join("birunicad_recent_projects.json")
+    }
+}
+
+fn load_recent_projects() -> Vec<RecentProjectEntry> {
+    let p = recent_projects_file();
+    if let Ok(txt) = std::fs::read_to_string(&p) {
+        let clean = txt.trim_start_matches('\u{feff}');
+        if let Ok(list) = serde_json::from_str::<Vec<RecentProjectEntry>>(clean) {
+            return list.into_iter().filter(|e| Path::new(&e.path).exists()).collect();
+        }
+    }
+    Vec::new()
+}
+
+fn save_recent_projects(list: &[RecentProjectEntry]) {
+    let p = recent_projects_file();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(p, json);
     }
 }

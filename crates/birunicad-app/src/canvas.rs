@@ -1,8 +1,8 @@
 use crate::state::{ActiveTool, BiruniAppState, Camera2D};
 use crate::ui_theme::{to_color32, workstation_palette};
 use biruni_engine::geom::{
-    BBox, V2, fp_local_to_board, oval_capsule_local_pts, point_in_polygon, sample_3pt_arc,
-    triangulate_polygon,
+    BBox, V2, fp_local_to_board, oval_capsule_local_pts, point_in_polygon, point_to_segment_dist,
+    sample_3pt_arc, triangulate_polygon,
 };
 use biruni_engine::pcb::{GraphicShape, PadShape};
 use biruni_engine::sch::LabelKind;
@@ -810,6 +810,11 @@ fn handle_schematic_interactions(
         }
     }
 
+    if response.clicked_by(egui::PointerButton::Secondary) && state.pending_anchor.is_some() {
+        state.pending_anchor = None;
+        return;
+    }
+
     if response.clicked_by(egui::PointerButton::Primary) {
         let Some(pos) = response.interact_pointer_pos() else { return };
         let w = screen_to_world(pos, cam, rect);
@@ -978,25 +983,49 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
     let pcb = &state.engine().pcb;
     let hi_net = state.selected_net.as_deref().or(state.hovered_net.as_deref());
 
-    // 1. Pre-Triangulated Non-Convex Copper Zone Pours (Thermal reliefs & planes in O(1) GPU Mesh!)
+    // Dynamic Copper Layer Z-Order: Inactive layers draw bottom-to-top, and `active_pcb_layer` ALWAYS draws ON TOP!
+    let mut cu_layers = pcb.copper_layers();
+    cu_layers.reverse();
+    if let Some(pos) = cu_layers.iter().position(|l| l == &state.active_pcb_layer) {
+        let active_l = cu_layers.remove(pos);
+        cu_layers.push(active_l);
+    }
+    let active_is_copper = state.active_pcb_layer.ends_with(".Cu");
+
+    // 1. Overlap-Free Even-Odd Scanline Copper Zone Pours (ordered back-to-front with Active Layer Focus!)
     if state.show_zone_fills {
-        for zm in &state.cached_zone_meshes {
-            if state.hidden_layers.contains(&zm.layer) || !view_bb.intersects(&zm.bbox) {
+        for layer in &cu_layers {
+            if state.hidden_layers.contains(layer) {
                 continue;
             }
-            let base = state.layer_palette.layer_color(&zm.layer, state.appearance);
-            let fill_c = to_color32(base.with_alpha(if state.appearance == Appearance::Cold { 0.24 } else { 0.20 }));
-            fill_triangulated_polygon(&painter, &zm.pts, &zm.tris, &cam, rect, fill_c);
+            let is_active_l = layer == &state.active_pcb_layer;
+            let alpha = if state.focus_active_layer && active_is_copper && !is_active_l {
+                0.06
+            } else if is_active_l {
+                if state.appearance == Appearance::Cold { 0.30 } else { 0.24 }
+            } else if state.appearance == Appearance::Cold {
+                0.20
+            } else {
+                0.16
+            };
+            let base = state.layer_palette.layer_color(layer, state.appearance);
+            let fill_c = to_color32(base.with_alpha(alpha));
+            for zm in &state.cached_zone_meshes {
+                if &zm.layer != layer || !view_bb.intersects(&zm.bbox) {
+                    continue;
+                }
+                fill_triangulated_polygon(&painter, &zm.pts, &zm.tris, &cam, rect, fill_c);
+            }
         }
     }
 
-    // 2. Copper Tracks & 3-Point Arcs (Back to Front, with Round Endcaps & Net-in-Track Labels!)
-    let mut cu_layers = pcb.copper_layers();
-    cu_layers.reverse();
+    // 2. Copper Tracks & 3-Point Arcs (Active Copper Layer guaranteed on top, with Selected Track Glow!)
     for layer in &cu_layers {
         if state.hidden_layers.contains(layer) {
             continue;
         }
+        let is_active_l = layer == &state.active_pcb_layer;
+        let dim_inactive = state.focus_active_layer && active_is_copper && !is_active_l;
         let base_c = state.layer_palette.layer_color(layer, state.appearance);
         for t in &pcb.tracks {
             if &t.layer != layer {
@@ -1006,30 +1035,43 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
             if !view_bb.intersects(&seg_bb) {
                 continue;
             }
+            let is_sel_track = state.selected_track_uuid.as_deref() == Some(t.uuid.as_str());
             let net_name = pcb.net_name(t.net_id);
-            let col = match hi_net {
-                Some(hn) if hn == net_name && !hn.is_empty() => wp.accent,
-                Some(_) => to_color32(base_c.with_alpha(0.24)),
-                None => to_color32(base_c),
+            let col = if is_sel_track {
+                Color32::from_rgb(56, 224, 255)
+            } else if dim_inactive {
+                to_color32(base_c.with_alpha(0.18))
+            } else {
+                match hi_net {
+                    Some(hn) if hn == net_name && !hn.is_empty() => wp.accent,
+                    Some(_) => to_color32(base_c.with_alpha(0.28)),
+                    None => to_color32(base_c),
+                }
             };
-            let w_px = ((t.width as f32) * cam.zoom_px_per_mm).max(1.25);
+            let w_px = ((t.width as f32) * cam.zoom_px_per_mm).max(1.35);
             let p1 = world_to_screen(t.start, &cam, rect);
             let p2 = world_to_screen(t.end, &cam, rect);
+            if is_sel_track {
+                painter.line_segment(
+                    [p1, p2],
+                    Stroke::new(w_px + 4.0, wp.accent.gamma_multiply(0.42)),
+                );
+            }
             painter.line_segment([p1, p2], Stroke::new(w_px, col));
-            if w_px >= 3.2 {
+            if w_px >= 3.0 {
                 painter.circle_filled(p1, w_px * 0.5, col);
                 painter.circle_filled(p2, w_px * 0.5, col);
             }
-            // High-zoom Net-Name Overlay directly inside horizontal/vertical copper tracks (KiCad 10 / Altium style!)
-            if state.show_pad_nets && w_px >= 13.0 && !net_name.is_empty() {
+            // High-zoom Net-Name Overlay directly inside horizontal/vertical copper tracks
+            if !dim_inactive && state.show_pad_nets && w_px >= 13.0 && !net_name.is_empty() {
                 let seg_px = p1.distance(p2);
-                if seg_px >= 54.0 && ((p1.y - p2.y).abs() < 2.0 || (p1.x - p2.x).abs() < 1.5) && (p1.y - p2.y).abs() < 2.0 {
+                if seg_px >= 54.0 && (p1.y - p2.y).abs() < 2.0 {
                     painter.text(
                         Pos2::new((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5),
                         Align2::CENTER_CENTER,
                         clean_cad_str(net_name),
                         FontId::monospace((w_px * 0.56).clamp(8.5, 13.0)),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 220),
                     );
                 }
             }
@@ -1040,13 +1082,18 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
             }
             let pts = sample_3pt_arc(arc.start, arc.mid, arc.end, 16);
             let spts: Vec<Pos2> = pts.into_iter().map(|p| world_to_screen(p, &cam, rect)).collect();
-            let w_px = ((arc.width as f32) * cam.zoom_px_per_mm).max(1.25);
-            painter.add(Shape::line(spts, Stroke::new(w_px, to_color32(base_c))));
+            let w_px = ((arc.width as f32) * cam.zoom_px_per_mm).max(1.35);
+            let arc_col = if dim_inactive {
+                to_color32(base_c.with_alpha(0.18))
+            } else {
+                to_color32(base_c)
+            };
+            painter.add(Shape::line(spts, Stroke::new(w_px, arc_col)));
         }
     }
 
-    // 3. Plated Vias (with Outer Copper Ring, Inner Annulus & Net Label at High Zoom)
-    let via_ring_col = Color32::from_rgb(212, 178, 92);
+    // 3. Plated Vias (with Outer Copper Ring, Inner Annulus & Selected Via Halo)
+    let via_ring_col = Color32::from_rgb(218, 184, 94);
     let hole_col = if state.appearance == Appearance::Cold {
         Color32::from_rgb(14, 17, 22)
     } else {
@@ -1056,14 +1103,18 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
         if !view_bb.contains(v.at) {
             continue;
         }
+        let is_sel_via = state.selected_via_uuid.as_deref() == Some(v.uuid.as_str());
         let c = world_to_screen(v.at, &cam, rect);
-        let r_out = ((v.size * 0.5) as f32 * cam.zoom_px_per_mm).max(2.2);
+        let r_out = ((v.size * 0.5) as f32 * cam.zoom_px_per_mm).max(2.4);
         let r_in = ((v.drill * 0.5) as f32 * cam.zoom_px_per_mm).max(1.0);
-        painter.circle_filled(c, r_out, via_ring_col);
+        if is_sel_via {
+            painter.circle_stroke(c, r_out + 3.5, Stroke::new(2.0_f32, Color32::from_rgb(56, 224, 255)));
+        }
+        painter.circle_filled(c, r_out, if is_sel_via { wp.accent } else { via_ring_col });
         painter.circle_filled(c, r_in, hole_col);
     }
 
-    // 4. Footprints: Exact Rotated & Custom Pads, Silkscreen/Fab/Courtyard Graphics & Exact Reference Legends!
+    // 4. Footprints: Clean Silkscreen Graphics & Exact Rotated Pads (Respecting Active Layer Focus!)
     for fp in &pcb.footprints {
         let fp_bb = fp.board_bbox();
         if !view_bb.intersects(&fp_bb) {
@@ -1071,20 +1122,25 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
         }
         let is_sel = state.selected_refs.contains(&fp.reference);
 
-        // 4a. Footprint Graphics (SilkS, Fab, CrtYd, including Arcs, Polygons & Silkscreen Reference Text!)
+        // 4a. Footprint Graphics (SilkS, Fab, CrtYd)
         for g in &fp.graphics {
             if state.hidden_layers.contains(g.layer()) {
                 continue;
             }
-            // Hide F.Fab / B.Fab Value text when zoomed out so only crisp Silkscreen References show cleanly
             if g.layer().ends_with(".Fab") && cam.zoom_px_per_mm < 11.0 {
                 continue;
             }
-            let gcol = if is_sel {
+            let opposite_side_silk = state.focus_active_layer
+                && ((state.active_pcb_layer == "B.Cu" && g.layer() == "F.SilkS")
+                    || (state.active_pcb_layer == "F.Cu" && g.layer() == "B.SilkS"));
+            let mut gcol = if is_sel {
                 wp.accent
             } else {
                 to_color32(state.layer_palette.layer_color(g.layer(), state.appearance))
             };
+            if opposite_side_silk && !is_sel {
+                gcol = gcol.gamma_multiply(0.22);
+            }
             draw_board_graphic(
                 &painter,
                 g,
@@ -1095,22 +1151,29 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
             );
         }
 
-        // 4b. Exact Rotated & Custom Polygon Pads + Plated Drill Holes + Pad Number & Net Name Overlays!
+        // 4b. Exact Rotated & Custom Polygon Pads + Plated Drill Holes + Pad Number & Net Name Overlays
         for pad in &fp.pads {
             let ppos = fp.pad_board_pos(pad);
             if !view_bb.contains(ppos) {
                 continue;
             }
             let sc = world_to_screen(ppos, &cam, rect);
-            let pcol = if is_sel || hi_net.is_some_and(|hn| !hn.is_empty() && hn == pad.net_name) {
+            let on_active_cu = !active_is_copper
+                || pad.drill.is_some()
+                || pad.matches_copper_layer(&state.active_pcb_layer, fp.is_back());
+
+            let mut pcol = if is_sel || hi_net.is_some_and(|hn| !hn.is_empty() && hn == pad.net_name) {
                 wp.accent
             } else if pad.drill.is_some() {
-                Color32::from_rgb(218, 178, 78) // Plated through-hole ENIG gold
+                Color32::from_rgb(222, 182, 82) // Plated through-hole ENIG gold
             } else if fp.is_back() || (pad.layers.iter().any(|l| l == "B.Cu") && !pad.layers.iter().any(|l| l == "F.Cu")) {
                 to_color32(state.layer_palette.layer_color("B.Cu", state.appearance))
             } else {
                 to_color32(state.layer_palette.layer_color("F.Cu", state.appearance))
             };
+            if state.focus_active_layer && !on_active_cu && !is_sel {
+                pcol = pcol.gamma_multiply(0.22);
+            }
 
             if pad.shape == PadShape::Circle {
                 let r_px = ((pad.size.x.max(pad.size.y) * 0.5) as f32 * cam.zoom_px_per_mm).max(1.5);
@@ -1230,22 +1293,64 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
         painter.line_segment([Pos2::new(cursor_x_clamped(cur_scr.x, rect), rect.top()), Pos2::new(cursor_x_clamped(cur_scr.x, rect), rect.bottom())], Stroke::new(0.8_f32, ch));
     }
 
-    // 10. Upgraded Interactive 45° Walk-Around Router with Magnetic Snap Ring, Clearance Halos & Telemetry HUD
+    // 10. Upgraded Interactive 45° Walk-Around Router, Target Pad Guides, Caliper Ruler & Silkscreen Text Preview
     if state.tool == ActiveTool::RouteTrack {
-        let net_id = state
+        let cur_net_id = state
             .selected_net
             .as_deref()
             .and_then(|nn| pcb.nets.iter().find(|n| n.name == nn).map(|n| n.id))
             .unwrap_or(0);
-        let (mag_pt, _) = find_magnetic_snap_target(
+        // When starting a new route (`pending_anchor.is_none()`), pass `0` so ANY pad on the board snaps magnetically!
+        let snap_filter_net = if state.pending_anchor.is_some() { cur_net_id } else { 0 };
+        let (mag_pt, hover_picked) = find_magnetic_snap_target(
             pcb,
             state.cursor_world,
             &state.active_pcb_layer,
-            net_id,
+            snap_filter_net,
             state.grid_step_mm,
         );
+        let preview_net_id = if state.pending_anchor.is_some() {
+            cur_net_id
+        } else {
+            hover_picked.as_ref().map(|(id, _)| *id).unwrap_or(0)
+        };
+
+        // Highlight all same-net target pads & draw dynamic guide line to nearest target pad!
+        if preview_net_id > 0 {
+            let mut nearest_target: Option<(V2, f64)> = None;
+            for fp in &pcb.footprints {
+                if fp.dnp {
+                    continue;
+                }
+                for pad in &fp.pads {
+                    if pad.net_id == preview_net_id {
+                        let ppos = fp.pad_board_pos(pad);
+                        let p_scr = world_to_screen(ppos, &cam, rect);
+                        let r_px = ((pad.size.x.max(pad.size.y) * 0.58) as f32 * cam.zoom_px_per_mm).max(5.5);
+                        painter.circle_stroke(p_scr, r_px, Stroke::new(1.7_f32, wp.ok));
+                        if let Some(anc) = state.pending_anchor {
+                            if ppos.dist(anc) > 0.25 {
+                                let d = ppos.dist(mag_pt);
+                                if nearest_target.is_none_or(|(_, best)| d < best) {
+                                    nearest_target = Some((ppos, d));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((tgt_pt, d)) = nearest_target {
+                if d > 0.05 {
+                    painter.line_segment(
+                        [world_to_screen(mag_pt, &cam, rect), world_to_screen(tgt_pt, &cam, rect)],
+                        Stroke::new(1.2_f32, wp.ok.gamma_multiply(0.65)),
+                    );
+                }
+            }
+        }
+
         let mag_scr = world_to_screen(mag_pt, &cam, rect);
-        painter.circle_stroke(mag_scr, 6.0, Stroke::new(1.6_f32, wp.ok));
+        painter.circle_stroke(mag_scr, 6.5, Stroke::new(1.8_f32, wp.ok));
 
         if let Some(anc) = state.pending_anchor {
             let prev = preview_interactive_route(
@@ -1254,10 +1359,9 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
                 mag_pt,
                 &state.active_pcb_layer,
                 state.route_width_mm,
-                net_id,
+                cur_net_id,
                 state.route_posture_straight,
             );
-            // Draw nearby obstacle clearance boundary halos (like KiCad Pcbnew walkaround aura!)
             let halo_col = wp.warn.gamma_multiply(0.32);
             for &(obs_pt, obs_r) in &prev.nearby_obstacles {
                 painter.circle_stroke(
@@ -1268,7 +1372,7 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
             }
 
             let prev_col = if prev.clearance_ok { wp.ok } else { wp.err };
-            let w_px = ((state.route_width_mm as f32) * cam.zoom_px_per_mm).max(2.0);
+            let w_px = ((state.route_width_mm as f32) * cam.zoom_px_per_mm).max(2.2);
             for s in &prev.segments {
                 let a = world_to_screen(s.start, &cam, rect);
                 let b = world_to_screen(s.end, &cam, rect);
@@ -1276,26 +1380,83 @@ pub fn draw_pcb_canvas(ui: &mut Ui, state: &mut BiruniAppState) {
                 painter.circle_filled(b, w_px * 0.5, prev_col);
             }
 
+            let net_lbl = state.selected_net.as_deref().unwrap_or("UNNETTED");
             let hud_text = format!(
-                "[{}]  dL {:.2} mm  |  Net {:.2} mm  |  W {:.3} mm  |  Z0 {:.1} Ω  |  {:.1} ps",
+                "[{} · {}]  dL {:.2} mm  |  W {:.3} mm  |  Z0 {:.1} Ω  |  RMB: Finish · V: Via/Layer · /: Posture",
                 state.active_pcb_layer,
+                net_lbl,
                 prev.segment_length_mm,
-                prev.total_net_length_mm,
                 state.route_width_mm,
-                prev.impedance_ohm,
-                prev.propagation_delay_ps
+                prev.impedance_ohm
             );
-            let hud_rect = Rect::from_min_size(mag_scr + Vec2::new(14.0, -30.0), Vec2::new(415.0, 22.0));
-            painter.rect_filled(hud_rect, 2.0, wp.header_bg.gamma_multiply(0.94));
-            painter.rect_stroke(hud_rect, 2.0, Stroke::new(1.0_f32, prev_col), egui::StrokeKind::Inside);
+            let hud_rect = Rect::from_min_size(mag_scr + Vec2::new(14.0, -32.0), Vec2::new(530.0, 24.0));
+            painter.rect_filled(hud_rect, 3.0, wp.header_bg.gamma_multiply(0.95));
+            painter.rect_stroke(hud_rect, 3.0, Stroke::new(1.1_f32, prev_col), egui::StrokeKind::Inside);
             painter.text(
-                hud_rect.left_center() + Vec2::new(7.0, 0.0),
+                hud_rect.left_center() + Vec2::new(8.0, 0.0),
                 Align2::LEFT_CENTER,
                 hud_text,
                 FontId::monospace(10.5),
                 wp.text_primary,
             );
+        } else if let Some((_, ref nn)) = hover_picked {
+            let badge = Rect::from_min_size(mag_scr + Vec2::new(12.0, -26.0), Vec2::new(220.0, 22.0));
+            painter.rect_filled(badge, 3.0, wp.header_bg.gamma_multiply(0.94));
+            painter.rect_stroke(badge, 3.0, Stroke::new(1.0_f32, wp.ok), egui::StrokeKind::Inside);
+            painter.text(
+                badge.left_center() + Vec2::new(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                format!("Click to route net '{}'", nn),
+                FontId::monospace(10.5),
+                wp.ok,
+            );
         }
+    } else if state.tool == ActiveTool::Measure || state.measure_start.is_some() {
+        if let Some(m_start) = state.measure_start {
+            let m_end = state.measure_end.unwrap_or(state.cursor_world);
+            let p_a = world_to_screen(m_start, &cam, rect);
+            let p_b = world_to_screen(m_end, &cam, rect);
+            let corner = Pos2::new(p_b.x, p_a.y);
+            let cal_col = Color32::from_rgb(250, 204, 21);
+            painter.line_segment([p_a, corner], Stroke::new(1.0_f32, cal_col.gamma_multiply(0.45)));
+            painter.line_segment([corner, p_b], Stroke::new(1.0_f32, cal_col.gamma_multiply(0.45)));
+            painter.line_segment([p_a, p_b], Stroke::new(2.0_f32, cal_col));
+            painter.circle_filled(p_a, 4.0, cal_col);
+            painter.circle_filled(p_b, 4.0, cal_col);
+
+            let dx = m_end.x - m_start.x;
+            let dy = m_end.y - m_start.y;
+            let dist = m_start.dist(m_end);
+            let angle = dy.atan2(dx).to_degrees();
+            let mid = Pos2::new((p_a.x + p_b.x) * 0.5, (p_a.y + p_b.y) * 0.5 - 18.0);
+            let txt = format!(
+                "{:.3} mm ({:.1} mil)  |  dX {:+.3}  dY {:+.3}  |  {:.1}°",
+                dist,
+                dist / 0.0254,
+                dx,
+                dy,
+                angle
+            );
+            let m_rect = Rect::from_center_size(mid, Vec2::new(390.0, 24.0));
+            painter.rect_filled(m_rect, 4.0, Color32::from_rgba_unmultiplied(15, 19, 26, 238));
+            painter.rect_stroke(m_rect, 4.0, Stroke::new(1.2_f32, cal_col), egui::StrokeKind::Inside);
+            painter.text(m_rect.center(), Align2::CENTER_CENTER, txt, FontId::monospace(10.8), cal_col);
+        }
+    } else if state.tool == ActiveTool::AddSilkText {
+        let silk_layer = if state.active_pcb_layer.starts_with("B.") {
+            "B.SilkS"
+        } else {
+            "F.SilkS"
+        };
+        let scol = to_color32(state.layer_palette.layer_color(silk_layer, state.appearance));
+        let fs = (1.2_f32 * cam.zoom_px_per_mm * 0.92).clamp(9.0, 20.0);
+        painter.text(
+            cur_scr,
+            Align2::LEFT_CENTER,
+            &state.silk_draft_text,
+            FontId::monospace(fs),
+            scol,
+        );
     } else if state.tool == ActiveTool::Lasso && state.lasso_trail.len() >= 2 {
         let pts: Vec<Pos2> = state.lasso_trail.iter().map(|p| world_to_screen(*p, &cam, rect)).collect();
         painter.add(Shape::closed_line(pts, Stroke::new(1.6_f32, to_color32(tc.accent))));
@@ -1477,6 +1638,29 @@ fn handle_pcb_interactions(
         }
     }
 
+    // Right-click finishes active trace / zone / measurement cleanly without leaving active tool
+    if response.clicked_by(egui::PointerButton::Secondary) {
+        if state.pending_anchor.is_some() {
+            state.pending_anchor = None;
+            state.status_toast = "Finished trace — click any pad to start next route".into();
+            return;
+        }
+        if !state.zone_draft_pts.is_empty() {
+            state.zone_draft_pts.clear();
+            return;
+        }
+        if state.measure_start.is_some() {
+            state.measure_start = None;
+            state.measure_end = None;
+            return;
+        }
+    }
+
+    if response.clicked_by(egui::PointerButton::Secondary) && state.pending_anchor.is_some() {
+        state.pending_anchor = None;
+        return;
+    }
+
     if response.clicked_by(egui::PointerButton::Primary) {
         let Some(pos) = response.interact_pointer_pos() else { return };
         let w = screen_to_world(pos, cam, rect);
@@ -1484,7 +1668,62 @@ fn handle_pcb_interactions(
 
         match state.tool {
             ActiveTool::Select => {
-                if let Some(fp) = state
+                // 1) Hit-test Plated Vias first (small targets)
+                if let Some(v) = state
+                    .engine()
+                    .pcb
+                    .vias
+                    .iter()
+                    .find(|v| v.at.dist(w) <= (v.size * 0.65).max(0.45))
+                    .cloned()
+                {
+                    let nn = state.engine().pcb.net_name(v.net_id).to_string();
+                    state.selected_refs.clear();
+                    state.selected_track_uuid = None;
+                    state.selected_via_uuid = Some(v.uuid);
+                    state.selected_net = if nn.is_empty() { None } else { Some(nn.clone()) };
+                    state.status_toast = format!(
+                        "Selected Via (Ø{:.2}/{:.2} mm{}) — press Delete to rip up",
+                        v.size,
+                        v.drill,
+                        if nn.is_empty() { String::new() } else { format!(", net '{}'", nn) }
+                    );
+                }
+                // 2) Hit-test Copper Tracks (preferring active copper layer first!)
+                else if let Some(trk) = state
+                    .engine()
+                    .pcb
+                    .tracks
+                    .iter()
+                    .filter(|t| {
+                        !state.hidden_layers.contains(&t.layer)
+                            && point_to_segment_dist(w, t.start, t.end) <= (t.width * 0.65 + 0.35)
+                    })
+                    .min_by(|a, b| {
+                        let pa = if a.layer == state.active_pcb_layer { 0 } else { 1 };
+                        let pb = if b.layer == state.active_pcb_layer { 0 } else { 1 };
+                        pa.cmp(&pb).then_with(|| {
+                            point_to_segment_dist(w, a.start, a.end)
+                                .partial_cmp(&point_to_segment_dist(w, b.start, b.end))
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    })
+                    .cloned()
+                {
+                    let nn = state.engine().pcb.net_name(trk.net_id).to_string();
+                    state.selected_refs.clear();
+                    state.selected_via_uuid = None;
+                    state.selected_track_uuid = Some(trk.uuid);
+                    state.selected_net = if nn.is_empty() { None } else { Some(nn.clone()) };
+                    state.status_toast = format!(
+                        "Selected Track ({}, W {:.3} mm{}) — press Delete to rip up",
+                        trk.layer,
+                        trk.width,
+                        if nn.is_empty() { String::new() } else { format!(", net '{}'", nn) }
+                    );
+                }
+                // 3) Hit-test Footprints
+                else if let Some(fp) = state
                     .engine()
                     .pcb
                     .footprints
@@ -1494,10 +1733,50 @@ fn handle_pcb_interactions(
                 {
                     let r = fp.reference.clone();
                     state.select_and_cross_probe(&r, false);
+                    if let Some(hn) = state.hovered_net.clone() {
+                        state.selected_net = Some(hn);
+                    }
                 } else {
                     state.selected_refs.clear();
+                    state.selected_track_uuid = None;
+                    state.selected_via_uuid = None;
+                    state.selected_net = state.hovered_net.clone();
                 }
-                state.selected_net = state.hovered_net.clone();
+            }
+            ActiveTool::Measure => {
+                if state.measure_start.is_none() || state.measure_end.is_some() {
+                    state.measure_start = Some(snapped);
+                    state.measure_end = None;
+                    state.status_toast = "Measure start set — click target point (Right-click clears)".into();
+                } else {
+                    state.measure_end = Some(snapped);
+                    if let Some(s) = state.measure_start {
+                        let d = s.dist(snapped);
+                        state.status_toast = format!("Measured {:.3} mm ({:.1} mil)", d, d / 0.0254);
+                    }
+                }
+            }
+            ActiveTool::AddSilkText => {
+                let txt = state.silk_draft_text.trim().to_string();
+                if !txt.is_empty() {
+                    let layer = if state.active_pcb_layer.starts_with("B.") {
+                        "B.SilkS".to_string()
+                    } else {
+                        "F.SilkS".to_string()
+                    };
+                    state.hidden_layers.remove(&layer);
+                    let _ = state.engine_mut().apply(Transaction::human(
+                        format!("Add silkscreen '{}'", txt),
+                        vec![Command::PcbAddGraphicText {
+                            text: txt.clone(),
+                            at: snapped,
+                            size: 1.2,
+                            layer: layer.clone(),
+                        }],
+                    ));
+                    state.refresh_checks();
+                    state.status_toast = format!("Placed '{}' on {}", txt, layer);
+                }
             }
             ActiveTool::RouteTrack => {
                 let cur_net_id = state
@@ -1505,15 +1784,17 @@ fn handle_pcb_interactions(
                     .as_deref()
                     .and_then(|nn| state.engine().pcb.nets.iter().find(|n| n.name == nn).map(|n| n.id))
                     .unwrap_or(0);
+                // When starting a brand-new trace, pass `0` so clicking ANY pad snaps to it and picks up its net!
+                let snap_net_filter = if state.pending_anchor.is_some() { cur_net_id } else { 0 };
                 let (mag_pt, picked_net) = find_magnetic_snap_target(
                     &state.engine().pcb,
                     w,
                     &state.active_pcb_layer,
-                    cur_net_id,
+                    snap_net_filter,
                     state.grid_step_mm,
                 );
                 if let Some(anc) = state.pending_anchor.take() {
-                    let net_id = picked_net.as_ref().map(|(id, _)| *id).unwrap_or(cur_net_id);
+                    let net_id = cur_net_id.max(picked_net.as_ref().map(|(id, _)| *id).unwrap_or(0));
                     let prev = preview_interactive_route(
                         &state.engine().pcb,
                         anc,
@@ -1533,15 +1814,19 @@ fn handle_pcb_interactions(
                         ));
                         state.refresh_checks();
                     }
-                    // End route automatically if user snapped onto a destination pad/via!
-                    if !prev.snapped_to_object {
+                    if prev.snapped_to_object {
+                        state.status_toast = format!(
+                            "Connected '{}' — click any pad to start next route",
+                            state.selected_net.as_deref().unwrap_or("trace")
+                        );
+                    } else {
                         state.pending_anchor = Some(prev.snapped_target);
                     }
                 } else {
                     if let Some((_, nn)) = picked_net {
-                        if !nn.is_empty() {
-                            state.selected_net = Some(nn);
-                        }
+                        state.selected_net = if nn.is_empty() { None } else { Some(nn) };
+                    } else {
+                        state.selected_net = None;
                     }
                     state.pending_anchor = Some(mag_pt);
                 }

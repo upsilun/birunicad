@@ -464,6 +464,88 @@ pub fn triangulate_polygon(poly: &[V2]) -> Vec<[u32; 3]> {
     tris
 }
 
+/// Exact Overlap-Free Even-Odd Trapezoidal Scanline Decomposer for keyhole copper zone pours (`filled_polygon`)
+/// and Gerber X2 `G36/G37` regions. Splits along exact polygon vertex Y-levels and emits 100% disjoint sloped
+/// trapezoids (`(vertices, triangles)`): zero overlapping diagonal alpha streaks AND zero stair-stepping at any zoom!
+pub fn triangulate_zone_even_odd(poly: &[V2]) -> (Vec<V2>, Vec<[u32; 3]>) {
+    if poly.len() < 3 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut bb = BBox::EMPTY;
+    let mut y_levels: Vec<f64> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        bb.include(p);
+        y_levels.push(p.y);
+    }
+    if !bb.is_valid() || bb.width() < 1e-4 || bb.height() < 1e-4 {
+        return (Vec::new(), Vec::new());
+    }
+
+    y_levels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut unique_ys: Vec<f64> = Vec::with_capacity(y_levels.len());
+    for y in y_levels {
+        if unique_ys.last().is_none_or(|&last| (y - last).abs() > 1e-5) {
+            unique_ys.push(y);
+        }
+    }
+    if unique_ys.len() < 2 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut verts: Vec<V2> = Vec::with_capacity(unique_ys.len() * 8);
+    let mut tris: Vec<[u32; 3]> = Vec::with_capacity(unique_ys.len() * 4);
+    let mut slab_edges: Vec<(f64, f64, f64)> = Vec::with_capacity(32); // (x_mid, x_top, x_bot)
+
+    for pair in unique_ys.windows(2) {
+        let y0 = pair[0];
+        let y1 = pair[1];
+        if y1 - y0 <= 1e-5 {
+            continue;
+        }
+        let ym = 0.5 * (y0 + y1);
+
+        slab_edges.clear();
+        for i in 0..poly.len() {
+            let a = poly[i];
+            let b = poly[(i + 1) % poly.len()];
+            if (a.y <= ym && b.y > ym) || (b.y <= ym && a.y > ym) {
+                let inv_dy = 1.0 / (b.y - a.y);
+                let dx = b.x - a.x;
+                let xt = a.x + (y0 - a.y) * inv_dy * dx;
+                let xb = a.x + (y1 - a.y) * inv_dy * dx;
+                let xm = 0.5 * (xt + xb);
+                slab_edges.push((xm, xt, xb));
+            }
+        }
+        if slab_edges.len() < 2 {
+            continue;
+        }
+        slab_edges.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut k = 0;
+        while k + 1 < slab_edges.len() {
+            let (_, xt_l, xb_l) = slab_edges[k];
+            let (_, xt_r, xb_r) = slab_edges[k + 1];
+            let xt0 = xt_l.min(xt_r);
+            let xt1 = xt_l.max(xt_r);
+            let xb0 = xb_l.min(xb_r);
+            let xb1 = xb_l.max(xb_r);
+            if (xt1 - xt0) + (xb1 - xb0) > 1e-4 {
+                let base = verts.len() as u32;
+                verts.push(V2::new(xt0, y0));
+                verts.push(V2::new(xt1, y0));
+                verts.push(V2::new(xb1, y1));
+                verts.push(V2::new(xb0, y1));
+                tris.push([base, base + 1, base + 2]);
+                tris.push([base, base + 2, base + 3]);
+            }
+            k += 2;
+        }
+    }
+
+    (verts, tris)
+}
+
 #[inline]
 fn point_in_triangle(p: V2, a: V2, b: V2, c: V2) -> bool {
     let c1 = (b - a).cross(p - a);

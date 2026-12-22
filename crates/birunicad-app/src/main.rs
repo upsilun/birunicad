@@ -1,4 +1,5 @@
 mod canvas;
+mod icons;
 mod panels;
 mod state;
 mod studio3d;
@@ -38,14 +39,18 @@ impl eframe::App for BiruniDesktopApp {
         let inst_fps = (1.0 / dt).clamp(10.0, 240.0);
         self.state.fps_smoothed = self.state.fps_smoothed * 0.88 + inst_fps * 0.12;
 
-        let dirty_mark = if self.state.engine().is_dirty() { " *" } else { "" };
-        let desired_title = format!(
-            "BiruniCAD {} — {}.kicad_pro{} [{}]",
-            biruni_engine::version(),
-            self.state.engine().project.name,
-            dirty_mark,
-            self.state.view.label()
-        );
+        let desired_title = if self.state.view == PrimaryView::Home && !self.state.has_open_project {
+            format!("BiruniCAD {} — Project Hub (.bircad)", biruni_engine::version())
+        } else {
+            let dirty_mark = if self.state.engine().is_dirty() { " *" } else { "" };
+            format!(
+                "BiruniCAD {} — {}{} [{}]",
+                biruni_engine::version(),
+                self.state.engine().display_filename(),
+                dirty_mark,
+                self.state.view.label()
+            )
+        };
         if desired_title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(desired_title.clone()));
             self.last_title = desired_title;
@@ -129,6 +134,23 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
         if i.modifiers.command && i.key_pressed(Key::J) {
             state.agent_bar_open = !state.agent_bar_open;
         }
+        if i.modifiers.command && i.key_pressed(Key::N) {
+            state.view = PrimaryView::Home;
+            state.split_mode = SplitMode::Single;
+        }
+        if i.modifiers.command && i.key_pressed(Key::O) {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter(
+                    "BiruniCAD & KiCad Projects (.bircad, .kicad_pro)",
+                    &["bircad", "kicad_pro", "kicad_pcb", "kicad_sch"],
+                )
+                .pick_file()
+            {
+                if let Err(e) = state.open_project_file(&path) {
+                    state.status_toast = e;
+                }
+            }
+        }
         if i.modifiers.command && i.key_pressed(Key::Z) {
             if i.modifiers.shift {
                 if let Some(lbl) = state.engine_mut().redo() {
@@ -147,16 +169,20 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
             }
         }
         if i.modifiers.command && i.key_pressed(Key::S) {
-            if let Ok(files) = state.engine_mut().save() {
-                state.status_toast = format!("Saved {} file(s)", files.len());
-            }
+            state.save_current_project();
         }
         if i.key_pressed(Key::Escape) {
             state.palette_open = false;
-            state.pending_anchor = None;
-            state.zone_draft_pts.clear();
-            state.lasso_trail.clear();
-            state.tool = ActiveTool::Select;
+            if state.pending_anchor.is_some() {
+                state.pending_anchor = None;
+                state.status_toast = "Finished trace".into();
+            } else {
+                state.zone_draft_pts.clear();
+                state.lasso_trail.clear();
+                state.measure_start = None;
+                state.measure_end = None;
+                state.tool = ActiveTool::Select;
+            }
         }
         if i.key_pressed(Key::F5) {
             state.refresh_checks();
@@ -172,7 +198,7 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
             state.run_spice_action();
         }
 
-        if !wants_kb {
+        if !wants_kb && state.view != PrimaryView::Home {
             if i.key_pressed(Key::Space) {
                 state.relative_origin = state.cursor_world;
                 state.status_toast = "Zeroed relative dX/dY origin".into();
@@ -180,13 +206,41 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
             if i.key_pressed(Key::U) {
                 state.units_mm = !state.units_mm;
             }
+            if i.key_pressed(Key::H) {
+                state.focus_active_layer = !state.focus_active_layer;
+                state.status_toast = if state.focus_active_layer {
+                    format!("Focused active layer {}", state.active_pcb_layer)
+                } else {
+                    "Exited layer focus mode".into()
+                };
+            }
+            if i.key_pressed(Key::M) {
+                state.tool = ActiveTool::Measure;
+                state.measure_start = None;
+                state.measure_end = None;
+            }
+            if i.key_pressed(Key::T) && state.view == PrimaryView::Board {
+                state.tool = ActiveTool::AddSilkText;
+            }
+            if i.key_pressed(Key::Num1) || i.key_pressed(Key::PageUp) {
+                state.active_pcb_layer = "F.Cu".into();
+                state.hidden_layers.remove("F.Cu");
+                state.status_toast = "Active layer: F.Cu (Top Copper)".into();
+            }
+            if i.key_pressed(Key::Num2) || i.key_pressed(Key::PageDown) {
+                state.active_pcb_layer = "B.Cu".into();
+                state.hidden_layers.remove("B.Cu");
+                state.status_toast = "Active layer: B.Cu (Bottom Copper)".into();
+            }
             if i.key_pressed(Key::X) {
                 state.view = PrimaryView::Board;
                 state.tool = ActiveTool::RouteTrack;
+                state.pending_anchor = None;
             }
             if i.key_pressed(Key::W) {
                 state.view = PrimaryView::Schematic;
                 state.tool = ActiveTool::DrawWire;
+                state.pending_anchor = None;
             }
             if i.key_pressed(Key::V) {
                 // Mid-route via drop + copper layer flip (`F.Cu <-> B.Cu`)!
@@ -208,6 +262,7 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
                     } else {
                         "F.Cu".into()
                     };
+                    state.hidden_layers.remove(&state.active_pcb_layer);
                     state.pending_anchor = Some(pt);
                     state.refresh_checks();
                 } else {
@@ -248,23 +303,39 @@ fn handle_global_hotkeys(ctx: &egui::Context, state: &mut BiruniAppState) {
                 }
             }
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                let refs: Vec<String> = state.selected_refs.iter().cloned().collect();
-                if !refs.is_empty() {
-                    let cmds: Vec<Command> = refs
-                        .into_iter()
-                        .map(|r| {
-                            if state.view == PrimaryView::Schematic {
-                                Command::SchDeleteItem { uuid: r }
-                            } else {
-                                Command::PcbDeleteItem { uuid: r }
-                            }
-                        })
-                        .collect();
-                    let _ = state
-                        .engine_mut()
-                        .apply(Transaction::human("Delete selected items", cmds));
-                    state.selected_refs.clear();
+                if let Some(tuuid) = state.selected_track_uuid.take() {
+                    let _ = state.engine_mut().apply(Transaction::human(
+                        "Delete track",
+                        vec![Command::PcbDeleteItem { uuid: tuuid }],
+                    ));
                     state.refresh_checks();
+                    state.status_toast = "Deleted copper track".into();
+                } else if let Some(vuuid) = state.selected_via_uuid.take() {
+                    let _ = state.engine_mut().apply(Transaction::human(
+                        "Delete via",
+                        vec![Command::PcbDeleteItem { uuid: vuuid }],
+                    ));
+                    state.refresh_checks();
+                    state.status_toast = "Deleted via".into();
+                } else {
+                    let refs: Vec<String> = state.selected_refs.iter().cloned().collect();
+                    if !refs.is_empty() {
+                        let cmds: Vec<Command> = refs
+                            .into_iter()
+                            .map(|r| {
+                                if state.view == PrimaryView::Schematic {
+                                    Command::SchDeleteItem { uuid: r }
+                                } else {
+                                    Command::PcbDeleteItem { uuid: r }
+                                }
+                            })
+                            .collect();
+                        let _ = state
+                            .engine_mut()
+                            .apply(Transaction::human("Delete selected items", cmds));
+                        state.selected_refs.clear();
+                        state.refresh_checks();
+                    }
                 }
             }
         }
@@ -276,11 +347,13 @@ fn main() {
 
     let mut snap_out: Option<PathBuf> = None;
     let mut gui_snap_out: Option<PathBuf> = None;
-    let mut view_str = String::from("board");
+    let mut view_str: Option<String> = None;
     let mut split_str: Option<String> = None;
-    let mut theme_str = String::from("cold"); // Default Dark CAD Workstation
+    let mut theme_str = String::from("cold");
     let mut size = (1540u32, 940u32);
     let mut highlight: Option<String> = None;
+    let mut active_layer_override: Option<String> = None;
+    let mut focus_layer_flag = false;
     let mut run_spice = false;
     let mut open_palette = false;
     let mut palette_query = String::new();
@@ -300,7 +373,7 @@ fn main() {
                 i += 2;
             }
             "--view" | "--scene" if i + 1 < args.len() => {
-                view_str = args[i + 1].clone();
+                view_str = Some(args[i + 1].clone());
                 i += 2;
             }
             "--split" if i + 1 < args.len() => {
@@ -310,6 +383,14 @@ fn main() {
             "--theme" if i + 1 < args.len() => {
                 theme_str = args[i + 1].clone();
                 i += 2;
+            }
+            "--layer" if i + 1 < args.len() => {
+                active_layer_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--focus-layer" => {
+                focus_layer_flag = true;
+                i += 1;
             }
             "--size" if i + 1 < args.len() => {
                 if let Some((w, h)) = args[i + 1].split_once('x') {
@@ -356,15 +437,15 @@ fn main() {
         }
     }
 
-    let engine = match project_path {
+    let opened_engine: Option<Engine> = match project_path {
         Some(p) => match Engine::open(&p) {
-            Ok(e) => e,
+            Ok(e) => Some(e),
             Err(err) => {
                 eprintln!("Failed to open {}: {}", p.display(), err);
                 std::process::exit(1);
             }
         },
-        None => Engine::default(),
+        None => None,
     };
 
     let appearance = if theme_str == "porcelain" || theme_str == "light" {
@@ -374,7 +455,8 @@ fn main() {
     };
 
     if let Some(out) = snap_out {
-        let kind = match view_str.as_str() {
+        let engine = opened_engine.unwrap_or_default();
+        let kind = match view_str.as_deref().unwrap_or("board") {
             "schematic" | "sch" => RenderTargetKind::Schematic,
             "3d" | "studio" => RenderTargetKind::Studio3D,
             "gerber" => RenderTargetKind::Gerber,
@@ -396,11 +478,10 @@ fn main() {
         return;
     }
 
-    let initial_title = format!(
-        "BiruniCAD {} — {}.kicad_pro",
-        biruni_engine::version(),
-        engine.project.name
-    );
+    let initial_title = match &opened_engine {
+        Some(eng) => format!("BiruniCAD {} — {}", biruni_engine::version(), eng.display_filename()),
+        None => format!("BiruniCAD {} — Project Hub (.bircad)", biruni_engine::version()),
+    };
     let native_options = eframe::NativeOptions {
         depth_buffer: 24,
         multisampling: 4,
@@ -411,25 +492,57 @@ fn main() {
         ..Default::default()
     };
 
-    let mut state = BiruniAppState::new(engine);
+    let mut state = BiruniAppState::new(opened_engine);
     state.appearance = appearance;
-    state.view = match view_str.as_str() {
-        "schematic" | "sch" => PrimaryView::Schematic,
-        "3d" | "studio" => PrimaryView::Studio3D,
-        "libraries" | "lib" => PrimaryView::Libraries,
-        "gerber" => {
-            state.refresh_gerbers();
-            PrimaryView::Gerber
-        }
-        "assembly" | "bom" => PrimaryView::Assembly,
-        _ => PrimaryView::Board,
-    };
+
+    if let Some(vs) = view_str.as_deref() {
+        state.view = match vs {
+            "home" | "welcome" => PrimaryView::Home,
+            "schematic" | "sch" => {
+                state.has_open_project = true;
+                PrimaryView::Schematic
+            }
+            "3d" | "studio" => {
+                state.has_open_project = true;
+                PrimaryView::Studio3D
+            }
+            "libraries" | "lib" => {
+                state.has_open_project = true;
+                PrimaryView::Libraries
+            }
+            "gerber" => {
+                state.has_open_project = true;
+                state.refresh_gerbers();
+                PrimaryView::Gerber
+            }
+            "assembly" | "bom" => {
+                state.has_open_project = true;
+                PrimaryView::Assembly
+            }
+            _ => {
+                state.has_open_project = true;
+                PrimaryView::Board
+            }
+        };
+    }
+
     if let Some(sp) = split_str.as_deref() {
+        state.has_open_project = true;
+        if state.view == PrimaryView::Home {
+            state.view = PrimaryView::Board;
+        }
         state.split_mode = match sp {
             "sch-board" | "sch+pcb" => SplitMode::SchAndBoard,
             "board-3d" | "pcb+3d" => SplitMode::BoardAnd3D,
             _ => SplitMode::Single,
         };
+    }
+    if let Some(l) = active_layer_override {
+        state.active_pcb_layer = l.clone();
+        state.hidden_layers.remove(&l);
+    }
+    if focus_layer_flag {
+        state.focus_active_layer = true;
     }
     if let Some(ref_name) = highlight.as_deref() {
         state.select_and_cross_probe(ref_name, zoom_override.is_some());

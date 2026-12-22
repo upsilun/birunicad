@@ -102,7 +102,29 @@ pub fn preview_interactive_route(
     posture_straight_first: bool,
 ) -> RoutePreview {
     let (target, _) = find_magnetic_snap_target(pcb, raw_target, layer, net_id, 0.0);
-    let snapped_to_object = target.dist(raw_target) > 1e-5;
+    let snapped_to_object = pcb
+        .footprints
+        .iter()
+        .filter(|f| !f.dnp)
+        .flat_map(|f| {
+            let is_back = f.is_back();
+            f.pads.iter().filter_map(move |p| {
+                if p.matches_copper_layer(layer, is_back)
+                    && (net_id == 0 || p.net_id == 0 || p.net_id == net_id)
+                {
+                    Some(f.pad_board_pos(p))
+                } else {
+                    None
+                }
+            })
+        })
+        .chain(
+            pcb.vias
+                .iter()
+                .filter(|v| net_id == 0 || v.net_id == 0 || v.net_id == net_id)
+                .map(|v| v.at),
+        )
+        .any(|pt| pt.dist(target) < 0.025 && pt.dist(start) > 0.05);
     let min_clear = 0.20;
 
     let pts_primary = build_45_path(start, target, posture_straight_first);

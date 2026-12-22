@@ -1,6 +1,7 @@
 use biruni_engine::Engine;
 use biruni_engine::geom::{
     BBox, V2, cad_vector_text_segments, fp_local_to_board, sample_3pt_arc, triangulate_polygon,
+    triangulate_zone_even_odd,
 };
 use biruni_engine::pcb::{Footprint, GraphicShape, Model3DRef};
 use eframe::egui_glow;
@@ -465,9 +466,9 @@ fn parse_vrml_appearance(
                                     let r = parse_f32(tokens, cur, 0.25);
                                     let g = parse_f32(tokens, cur, 0.25);
                                     let b = parse_f32(tokens, cur, 0.25);
-                                    // Lift pure-black (0,0,0) VRML epoxy bodies slightly so studio lighting reveals 3D bevels!
-                                    mat.diffuse = if r + g + b < 0.04 {
-                                        [0.13, 0.14, 0.16]
+                                    // Lift near-black VRML plastic/epoxy bodies to satin charcoal so every pin cavity & chamfer is crisp
+                                    mat.diffuse = if r + g + b < 0.26 {
+                                        [r.max(0.18), g.max(0.19), b.max(0.22)]
                                     } else {
                                         [r, g, b]
                                     };
@@ -620,28 +621,39 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
     };
 
     let (mask_rgb, mask_spec, mask_shine) = match pcb.stackup.solder_mask_color.to_ascii_lowercase().as_str() {
-        s if s.contains("black") => ([0.09, 0.10, 0.11], 0.18, 18.0),
-        s if s.contains("blue") => ([0.06, 0.22, 0.48], 0.42, 42.0),
-        s if s.contains("red") => ([0.52, 0.08, 0.09], 0.44, 42.0),
-        s if s.contains("purple") => ([0.24, 0.09, 0.42], 0.40, 38.0),
-        s if s.contains("white") => ([0.88, 0.87, 0.84], 0.35, 36.0),
-        _ => ([0.05, 0.30, 0.16], 0.45, 46.0), // Rich realistic PCB Emerald Solder Mask
+        s if s.contains("black") => ([0.08, 0.09, 0.10], 0.26, 28.0),
+        s if s.contains("blue") => ([0.05, 0.20, 0.45], 0.46, 48.0),
+        s if s.contains("red") => ([0.48, 0.07, 0.08], 0.46, 48.0),
+        s if s.contains("purple") => ([0.22, 0.08, 0.39], 0.44, 44.0),
+        s if s.contains("white") => ([0.86, 0.85, 0.82], 0.38, 40.0),
+        _ => ([0.035, 0.24, 0.125], 0.46, 52.0), // Deep emerald solder mask over bare FR4 gap
     };
-    let fr4_edge = [0.64, 0.54, 0.27];
+    let fr4_edge = [0.68, 0.57, 0.29];
+    // Distinct lighter copper-under-soldermask relief so traces & copper pours read clearly in 3D
     let copper_masked = [
-        (mask_rgb[0] * 0.72 + 0.16_f32).min(1.0),
-        (mask_rgb[1] * 0.75 + 0.18_f32).min(1.0),
-        (mask_rgb[2] * 0.72 + 0.11_f32).min(1.0),
+        (mask_rgb[0] * 0.78 + 0.11_f32).min(1.0),
+        (mask_rgb[1] * 1.18 + 0.13_f32).min(1.0),
+        (mask_rgb[2] * 0.92 + 0.08_f32).min(1.0),
+    ];
+    let trace_masked = [
+        (copper_masked[0] + 0.045_f32).min(1.0),
+        (copper_masked[1] + 0.065_f32).min(1.0),
+        (copper_masked[2] + 0.035_f32).min(1.0),
+    ];
+    let contact_shadow_rgb = [
+        mask_rgb[0] * 0.42,
+        mask_rgb[1] * 0.42,
+        mask_rgb[2] * 0.42,
     ];
     let pad_finish = if pcb.stackup.surface_finish.to_ascii_uppercase().contains("HASL") {
-        ([0.78, 0.80, 0.82], 0.82, 72.0)
+        ([0.80, 0.82, 0.85], 0.88, 82.0)
     } else {
-        ([0.88, 0.73, 0.34], 0.85, 78.0) // Brushed ENIG Gold
+        ([0.92, 0.76, 0.34], 0.90, 88.0) // Bright ENIG Gold
     };
     let silk_col = if pcb.stackup.solder_mask_color.to_ascii_lowercase().contains("white") {
         [0.12, 0.13, 0.15]
     } else {
-        [0.93, 0.93, 0.90]
+        [0.96, 0.95, 0.90]
     };
 
     // 1. Subtle Studio Reference Grid Plane at Z = -2.8 mm
@@ -704,7 +716,7 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
         );
     }
 
-    // 3. Filled Copper Zones under Solder Mask (F.Cu & B.Cu)
+    // 3. Filled Copper Zones under Solder Mask (F.Cu & B.Cu) — overlap-free even-odd scanline mesh
     for z in &pcb.zones {
         if z.is_keepout {
             continue;
@@ -716,38 +728,38 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
             let is_top = fp.layer == "F.Cu";
             let z_h = if is_top { thick + 0.012 } else { -0.012 };
             let n = if is_top { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
-            let tris = triangulate_polygon(&fp.pts);
+            let (zpts, tris) = triangulate_zone_even_odd(&fp.pts);
             for tri in tris {
-                let a = to_3d_xy(fp.pts[tri[0] as usize]);
-                let b = to_3d_xy(fp.pts[tri[1] as usize]);
-                let c = to_3d_xy(fp.pts[tri[2] as usize]);
-                push_tri(&mut verts, [a.0, a.1, z_h], [c.0, c.1, z_h], [b.0, b.1, z_h], n, copper_masked, 0.48, 48.0);
+                let a = to_3d_xy(zpts[tri[0] as usize]);
+                let b = to_3d_xy(zpts[tri[1] as usize]);
+                let c = to_3d_xy(zpts[tri[2] as usize]);
+                push_tri(&mut verts, [a.0, a.1, z_h], [c.0, c.1, z_h], [b.0, b.1, z_h], n, copper_masked, 0.50, 52.0);
             }
         }
     }
 
-    // 4. Raised 3D Copper Tracks & Arcs (Top & Bottom)
+    // 4. Raised 3D Copper Tracks & Arcs (Top & Bottom) with beveled 3D thickness
     for t in &pcb.tracks {
         if t.layer != "F.Cu" && t.layer != "B.Cu" {
             continue;
         }
         let is_top = t.layer == "F.Cu";
-        let z_h = if is_top { thick + 0.022 } else { -0.022 };
+        let z_h = if is_top { thick + 0.026 } else { -0.026 };
         let a = to_3d_xy(t.start);
         let b = to_3d_xy(t.end);
-        push_flat_ribbon(&mut verts, [a.0, a.1], [b.0, b.1], z_h, t.width as f32, copper_masked, 0.52, 52.0, is_top);
+        push_extruded_ribbon(&mut verts, [a.0, a.1], [b.0, b.1], if is_top { thick } else { 0.0 }, z_h, t.width as f32, trace_masked, 0.56, 56.0);
     }
     for arc in &pcb.arcs {
         if arc.layer != "F.Cu" && arc.layer != "B.Cu" {
             continue;
         }
         let is_top = arc.layer == "F.Cu";
-        let z_h = if is_top { thick + 0.022 } else { -0.022 };
+        let z_h = if is_top { thick + 0.026 } else { -0.026 };
         let pts = sample_3pt_arc(arc.start, arc.mid, arc.end, 16);
         for seg in pts.windows(2) {
             let a = to_3d_xy(seg[0]);
             let b = to_3d_xy(seg[1]);
-            push_flat_ribbon(&mut verts, [a.0, a.1], [b.0, b.1], z_h, arc.width as f32, copper_masked, 0.52, 52.0, is_top);
+            push_extruded_ribbon(&mut verts, [a.0, a.1], [b.0, b.1], if is_top { thick } else { 0.0 }, z_h, arc.width as f32, trace_masked, 0.56, 56.0);
         }
     }
 
@@ -782,7 +794,7 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
             pad_finish.0
         };
 
-        // Render exact rotated pad shapes + plated through-hole barrels
+        // Render exact rotated 3D extruded metallic pads (top cap + 3D perimeter side walls) + plated through-hole barrels
         for pad in &fp.pads {
             let on_top = pad.matches_copper_layer("F.Cu", fp.is_back());
             let on_bot = pad.matches_copper_layer("B.Cu", fp.is_back());
@@ -793,7 +805,8 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
                     if (is_top && !on_top) || (!is_top && !on_bot) {
                         continue;
                     }
-                    let z_h = if is_top { thick + 0.032 } else { -0.032 };
+                    let z0 = if is_top { thick } else { 0.0 };
+                    let z_h = if is_top { thick + 0.052 } else { -0.052 };
                     let n = if is_top { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
                     for tri in &tris {
                         let a = to_3d_xy(poly[tri[0] as usize]);
@@ -805,6 +818,29 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
                             [c.0, c.1, z_h],
                             [b.0, b.1, z_h],
                             n,
+                            pad_col,
+                            pad_finish.1,
+                            pad_finish.2,
+                        );
+                    }
+                    // Extruded 3D pad side walls for crisp metallic catchlights
+                    for i in 0..poly.len() {
+                        let a = to_3d_xy(poly[i]);
+                        let b = to_3d_xy(poly[(i + 1) % poly.len()]);
+                        let dx = b.0 - a.0;
+                        let dy = b.1 - a.1;
+                        if dx * dx + dy * dy < 1e-6 {
+                            continue;
+                        }
+                        let sn = normalize3([dy, -dx, 0.0]);
+                        let (zb, zt) = if z0 < z_h { (z0, z_h) } else { (z_h, z0) };
+                        push_quad(
+                            &mut verts,
+                            [a.0, a.1, zb],
+                            [b.0, b.1, zb],
+                            [b.0, b.1, zt],
+                            [a.0, a.1, zt],
+                            sn,
                             pad_col,
                             pad_finish.1,
                             pad_finish.2,
@@ -826,12 +862,33 @@ pub fn build_pcb_3d_scene_vertices(engine: &Engine, selected_refs: &std::collect
                 continue;
             }
             let is_top = g.layer() == "F.SilkS";
-            let z_h = if is_top { thick + 0.036 } else { -0.036 };
+            let z_h = if is_top { thick + 0.040 } else { -0.040 };
             emit_3d_silkscreen_graphic(&mut verts, g, Some(fp), &to_3d_xy, z_h, is_top, silk_col);
         }
 
         if fp.dnp || fp.reference.starts_with("LOGO") {
             continue;
+        }
+
+        // Subtle ambient contact shadow under populated component body so parts look grounded on PCB
+        let fbb = fp.board_bbox();
+        if fbb.is_valid() && fbb.width() > 0.6 && fbb.height() > 0.6 && !fp.pads.is_empty() {
+            let sc = to_3d_xy(fbb.center());
+            let sw = (fbb.width() as f32 * 0.36).clamp(0.3, 18.0);
+            let sh = (fbb.height() as f32 * 0.36).clamp(0.3, 18.0);
+            let sz = if fp.is_back() { -0.016 } else { thick + 0.016 };
+            let sn = if fp.is_back() { [0.0, 0.0, -1.0] } else { [0.0, 0.0, 1.0] };
+            push_quad(
+                &mut verts,
+                [sc.0 - sw, sc.1 - sh, sz],
+                [sc.0 + sw, sc.1 - sh, sz],
+                [sc.0 + sw, sc.1 + sh, sz],
+                [sc.0 - sw, sc.1 + sh, sz],
+                sn,
+                contact_shadow_rgb,
+                0.05,
+                8.0,
+            );
         }
 
         // Try loading real KiCad `.wrl` VRML 2.0 3D model(s) first!
@@ -977,7 +1034,12 @@ fn emit_parametric_3d_package(
         return;
     }
     let lib_up = fp.lib_id.to_ascii_uppercase();
-    if lib_up.contains("MOUNTINGHOLE") || lib_up.contains("FIDUCIAL") || lib_up.contains("TESTPOINT") {
+    if lib_up.contains("MOUNTINGHOLE")
+        || lib_up.contains("FIDUCIAL")
+        || lib_up.contains("TESTPOINT")
+        || lib_up.contains("PCB_TRACES")
+        || lib_up.contains("SOLDERJUMPER")
+    {
         return;
     }
 
@@ -999,49 +1061,177 @@ fn emit_parametric_3d_package(
     let w = (fbb.width() as f32 * 0.82).max(0.8);
     let h = (fbb.height() as f32 * 0.82).max(0.8);
 
-    // Case 1: TO-220 Regulator / Power Transistor (e.g. U3 L7805!)
+    let is_conn_ref = fp.reference.starts_with('J') || fp.reference.starts_with('P');
+
+    // Case 0A: Miniature JST / Shrouded SMD Wire-to-Board Connector (e.g. JST-SH 1.0mm / JST-PH 2.0mm)
+    if lib_up.contains("JST") {
+        let sx = (w * 0.86).clamp(2.5, 16.0);
+        let sy = (h * 0.84).clamp(2.5, 10.0);
+        let jst_h = 2.95_f32;
+        let wall = 0.35_f32;
+        let housing = tint([0.88, 0.85, 0.78]); // Classic natural ivory JST nylon housing
+        let z0 = z_base;
+        let z1 = z_base + z_dir * jst_h;
+        let z_in0 = z0 + z_dir * wall;
+        let z_in1 = z1 - z_dir * wall;
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z0], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z_in0], housing, 0.30, 28.0);
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z_in1], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z1], housing, 0.30, 28.0);
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z_in0], [c_xy.0 - sx * 0.5 + wall, c_xy.1 + sy * 0.5, z_in1], housing, 0.30, 28.0);
+        push_box_3d(verts, [c_xy.0 + sx * 0.5 - wall, c_xy.1 - sy * 0.5, z_in0], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z_in1], housing, 0.30, 28.0);
+        for pad in &fp.pads {
+            let p = to_3d_xy(fp.pad_board_pos(pad));
+            let pr = (pad.size.x.min(pad.size.y) as f32 * 0.28).clamp(0.12, 0.35);
+            push_box_3d(verts, [p.0 - pr, p.1 - pr, z_base], [p.0 + pr, p.1 + pr, z_base + z_dir * 1.3], [0.84, 0.86, 0.89], 0.86, 82.0);
+        }
+        return;
+    }
+
+    // Case 0B: Hollow Metallic USB-A / USB-C Port Receptacle (only actual J*/P* USB connector footprints!)
+    if is_conn_ref && lib_up.contains("USB") {
+        let sx = (w * 0.94).max(6.5);
+        let sy = (h * 0.94).max(7.5);
+        let port_h = if lib_up.contains("USB_C") || lib_up.contains("TYPE-C") { 3.2_f32 } else { 5.6_f32 };
+        let wall = 0.42_f32;
+        let shell = tint([0.76, 0.79, 0.83]);
+        let z0 = z_base;
+        let z1 = z_base + z_dir * port_h;
+        let z_in0 = z0 + z_dir * wall;
+        let z_in1 = z1 - z_dir * wall;
+        // Non-overlapping Bottom & Top stainless shield plates (zero Z-fighting!)
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z0], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z_in0], shell, 0.88, 92.0);
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z_in1], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z1], shell, 0.88, 92.0);
+        // Left & Right shield walls + back wall strictly between z_in0 and z_in1
+        push_box_3d(verts, [c_xy.0 - sx * 0.5, c_xy.1 - sy * 0.5, z_in0], [c_xy.0 - sx * 0.5 + wall, c_xy.1 + sy * 0.5, z_in1], shell, 0.88, 92.0);
+        push_box_3d(verts, [c_xy.0 + sx * 0.5 - wall, c_xy.1 - sy * 0.5, z_in0], [c_xy.0 + sx * 0.5, c_xy.1 + sy * 0.5, z_in1], shell, 0.88, 92.0);
+        push_box_3d(verts, [c_xy.0 - sx * 0.5 + wall, c_xy.1 - sy * 0.5, z_in0], [c_xy.0 + sx * 0.5 - wall, c_xy.1 - sy * 0.5 + wall * 1.4, z_in1], [0.12, 0.13, 0.15], 0.2, 16.0);
+        // USB 3.0 blue internal insulator tongue + 4 gold contact fingers
+        let tz0 = z0 + z_dir * (port_h * 0.42);
+        let tz1 = z0 + z_dir * (port_h * 0.58);
+        push_box_3d(
+            verts,
+            [c_xy.0 - sx * 0.36, c_xy.1 - sy * 0.40, tz0],
+            [c_xy.0 + sx * 0.36, c_xy.1 + sy * 0.38, tz1],
+            tint([0.12, 0.38, 0.78]),
+            0.35,
+            32.0,
+        );
+        for k in 0..4 {
+            let t = (k as f32 - 1.5) * (sx * 0.17);
+            push_box_3d(
+                verts,
+                [c_xy.0 + t - sx * 0.045, c_xy.1 - sy * 0.35, tz1],
+                [c_xy.0 + t + sx * 0.045, c_xy.1 + sy * 0.34, tz1 + z_dir * 0.14],
+                [0.94, 0.78, 0.32],
+                0.92,
+                96.0,
+            );
+        }
+        return;
+    }
+
+    // Case 1: TO-220 Regulator / Power Transistor (e.g. U3 L7805 with drilled heatsink tab!)
     if lib_up.contains("TO-220") {
         let horiz = lib_up.contains("HORIZONTAL");
         if horiz {
-            // Brushed aluminum heatsink tab flat on PCB + black epoxy body + 3 silver leads
             push_box_3d(
                 verts,
                 [c_xy.0 - w * 0.46, c_xy.1 - h * 0.46, z_base],
                 [c_xy.0 + w * 0.46, c_xy.1 + h * 0.46, z_base + z_dir * 1.25],
-                tint([0.74, 0.77, 0.80]),
-                0.85,
-                84.0,
+                tint([0.76, 0.79, 0.83]),
+                0.88,
+                88.0,
+            );
+            // Drilled 3.6mm mounting hole ring on TO-220 heatsink tab
+            push_cylinder_z(
+                verts,
+                (c_xy.0, c_xy.1 + h * 0.28),
+                1.65,
+                z_base,
+                z_base + z_dir * 1.30,
+                [0.09, 0.11, 0.13],
+                0.10,
+                12.0,
+                18,
             );
             push_box_3d(
                 verts,
-                [c_xy.0 - w * 0.42, c_xy.1 - h * 0.22, z_base + z_dir * 1.25],
-                [c_xy.0 + w * 0.42, c_xy.1 + h * 0.34, z_base + z_dir * 4.4],
-                tint([0.15, 0.16, 0.18]),
-                0.28,
-                28.0,
+                [c_xy.0 - w * 0.42, c_xy.1 - h * 0.24, z_base + z_dir * 1.25],
+                [c_xy.0 + w * 0.42, c_xy.1 + h * 0.16, z_base + z_dir * 4.5],
+                tint([0.19, 0.20, 0.23]),
+                0.34,
+                36.0,
             );
         } else {
             push_box_3d(
                 verts,
                 [c_xy.0 - w * 0.45, c_xy.1 + h * 0.18, z_base],
                 [c_xy.0 + w * 0.45, c_xy.1 + h * 0.34, z_base + z_dir * 14.2],
-                tint([0.74, 0.77, 0.80]),
-                0.85,
-                84.0,
+                tint([0.76, 0.79, 0.83]),
+                0.88,
+                88.0,
             );
             push_box_3d(
                 verts,
                 [c_xy.0 - w * 0.45, c_xy.1 - h * 0.32, z_base + z_dir * 2.0],
                 [c_xy.0 + w * 0.45, c_xy.1 + h * 0.18, z_base + z_dir * 10.8],
-                tint([0.15, 0.16, 0.18]),
-                0.28,
-                28.0,
+                tint([0.19, 0.20, 0.23]),
+                0.34,
+                36.0,
             );
         }
         for pad in &fp.pads {
             let p = to_3d_xy(fp.pad_board_pos(pad));
-            push_cylinder_z(verts, p, 0.32, z_base - z_dir * 1.8, z_base + z_dir * 2.2, tint([0.78, 0.80, 0.82]), 0.8, 72.0, 10);
+            push_cylinder_z(verts, p, 0.34, z_base - z_dir * 1.8, z_base + z_dir * 2.3, tint([0.82, 0.84, 0.87]), 0.86, 80.0, 12);
         }
+        return;
+    }
+
+    // Case 1B: Tactile Pushbutton Switch (`SW*`)
+    if fp.reference.starts_with("SW") || lib_up.contains("SW_PUSH") || lib_up.contains("TACT") {
+        let bw = (w * 0.76).clamp(3.0, 7.0);
+        let bh = (h * 0.76).clamp(3.0, 7.0);
+        push_box_3d(
+            verts,
+            [c_xy.0 - bw * 0.5, c_xy.1 - bh * 0.5, z_base],
+            [c_xy.0 + bw * 0.5, c_xy.1 + bh * 0.5, z_base + z_dir * 2.4],
+            tint([0.20, 0.21, 0.24]),
+            0.30,
+            28.0,
+        );
+        push_box_3d(
+            verts,
+            [c_xy.0 - bw * 0.46, c_xy.1 - bh * 0.46, z_base + z_dir * 2.4],
+            [c_xy.0 + bw * 0.46, c_xy.1 + bh * 0.46, z_base + z_dir * 2.65],
+            [0.78, 0.80, 0.84],
+            0.88,
+            84.0,
+        );
+        push_cylinder_z(
+            verts,
+            c_xy,
+            (bw.min(bh) * 0.28).max(1.0),
+            z_base + z_dir * 2.65,
+            z_base + z_dir * 4.2,
+            tint([0.85, 0.26, 0.20]),
+            0.45,
+            40.0,
+            18,
+        );
+        return;
+    }
+
+    // Case 1C: Metallic Crystal / Oscillator Can (`Y*` / `X*` / `CRYSTAL`)
+    if fp.reference.starts_with('Y') || fp.reference.starts_with('X') || lib_up.contains("CRYSTAL") {
+        let cw = (w * 0.82).max(2.0);
+        let ch = (h * 0.72).max(1.6);
+        push_box_3d(
+            verts,
+            [c_xy.0 - cw * 0.5, c_xy.1 - ch * 0.5, z_base + z_dir * 0.2],
+            [c_xy.0 + cw * 0.5, c_xy.1 + ch * 0.5, z_base + z_dir * 3.4],
+            tint([0.80, 0.82, 0.86]),
+            0.90,
+            92.0,
+        );
         return;
     }
 
@@ -1123,11 +1313,12 @@ fn emit_parametric_3d_package(
         return;
     }
 
-    // Case 5: Multi-Pin IC / Connector / Socket (Matte epoxy body + Pin-1 marker + Individual metallic pins!)
-    let pkg_h = if fp.reference.starts_with('J') || fp.reference.starts_with('P') {
-        6.5_f32
+    // Case 5: Multi-Pin IC / Connector / Socket (Chamfered epoxy body + Pin-1 notch/marker + Gull-wing / THT metallic pins!)
+    let is_conn = fp.reference.starts_with('J') || fp.reference.starts_with('P');
+    let pkg_h = if is_conn {
+        6.2_f32
     } else if fp.pads.iter().any(|p| p.drill.is_some()) {
-        3.6_f32
+        3.8_f32
     } else {
         1.55_f32
     };
@@ -1135,43 +1326,68 @@ fn emit_parametric_3d_package(
     let body_sy = (h * 0.84).max(1.0);
     push_box_3d(
         verts,
-        [c_xy.0 - body_sx * 0.5, c_xy.1 - body_sy * 0.5, z_base + z_dir * 0.35],
-        [c_xy.0 + body_sx * 0.5, c_xy.1 + body_sy * 0.5, z_base + z_dir * pkg_h],
-        tint([0.16, 0.17, 0.20]),
-        0.26,
-        28.0,
+        [c_xy.0 - body_sx * 0.5, c_xy.1 - body_sy * 0.5, z_base + z_dir * 0.30],
+        [c_xy.0 + body_sx * 0.5, c_xy.1 + body_sy * 0.5, z_base + z_dir * (pkg_h - 0.18)],
+        tint([0.20, 0.21, 0.24]),
+        0.32,
+        34.0,
     );
-    // Silver metallic leads for every pad
+    // Stepped top chamfer cap so IC top face has crisp 3D edge bevel catchlight
+    push_box_3d(
+        verts,
+        [c_xy.0 - body_sx * 0.46, c_xy.1 - body_sy * 0.46, z_base + z_dir * (pkg_h - 0.18)],
+        [c_xy.0 + body_sx * 0.46, c_xy.1 + body_sy * 0.46, z_base + z_dir * pkg_h],
+        tint([0.23, 0.24, 0.28]),
+        0.36,
+        38.0,
+    );
+    // Formed metallic gull-wing / THT leads for every pad
     for (idx, pad) in fp.pads.iter().enumerate() {
         let p = to_3d_xy(fp.pad_board_pos(pad));
-        let lead_r = (pad.size.x.min(pad.size.y) as f32 * 0.26).clamp(0.14, 0.38);
+        let lead_r = (pad.size.x.min(pad.size.y) as f32 * 0.25).clamp(0.13, 0.36);
         let z0 = if pad.drill.is_some() {
             z_base - z_dir * 1.6
         } else {
             z_base
         };
+        let shoulder_z = z_base + z_dir * (pkg_h * 0.56);
+        // Vertical knee + solder foot
         push_box_3d(
             verts,
             [p.0 - lead_r, p.1 - lead_r, z0],
-            [p.0 + lead_r, p.1 + lead_r, z_base + z_dir * (pkg_h * 0.62)],
-            [0.80, 0.82, 0.85],
-            0.84,
-            78.0,
+            [p.0 + lead_r, p.1 + lead_r, shoulder_z],
+            [0.83, 0.85, 0.88],
+            0.88,
+            84.0,
+        );
+        // Horizontal shoulder bridge from package side into vertical knee
+        let bx = c_xy.0 + (p.0 - c_xy.0) * 0.62;
+        let by = c_xy.1 + (p.1 - c_xy.1) * 0.62;
+        push_extruded_ribbon(
+            verts,
+            [bx, by],
+            [p.0, p.1],
+            shoulder_z - z_dir * 0.16,
+            shoulder_z,
+            lead_r * 1.7,
+            [0.84, 0.86, 0.89],
+            0.88,
+            84.0,
         );
         if idx == 0 {
-            // Pin 1 dimple marker on top of IC
-            let mx = c_xy.0 + (p.0 - c_xy.0) * 0.55;
-            let my = c_xy.1 + (p.1 - c_xy.1) * 0.55;
+            // High-contrast laser-marked Pin 1 dot on top of IC
+            let mx = c_xy.0 + (p.0 - c_xy.0) * 0.52;
+            let my = c_xy.1 + (p.1 - c_xy.1) * 0.52;
             push_cylinder_z(
                 verts,
                 (mx, my),
-                0.35,
+                0.38,
                 z_base + z_dir * pkg_h,
-                z_base + z_dir * (pkg_h + 0.06),
-                [0.72, 0.72, 0.70],
-                0.2,
-                16.0,
-                12,
+                z_base + z_dir * (pkg_h + 0.08),
+                [0.86, 0.86, 0.82],
+                0.35,
+                24.0,
+                14,
             );
         }
     }
@@ -1386,6 +1602,47 @@ fn push_flat_ribbon(
         specular,
         shininess,
     );
+}
+
+fn push_extruded_ribbon(
+    verts: &mut Vec<GpuVertex3D>,
+    a: [f32; 2],
+    b: [f32; 2],
+    z_a: f32,
+    z_b: f32,
+    width: f32,
+    color: [f32; 3],
+    specular: f32,
+    shininess: f32,
+) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-5 {
+        return;
+    }
+    let z0 = z_a.min(z_b);
+    let z1 = z_a.max(z_b);
+    let is_top = z_b >= z_a;
+    let hw = 0.5 * width;
+    let nx = -dy / len * hw;
+    let ny = dx / len * hw;
+    let side_n = [-dy / len, dx / len, 0.0];
+    let neg_side_n = [dy / len, -dx / len, 0.0];
+
+    let p0 = [a[0] - nx, a[1] - ny];
+    let p1 = [b[0] - nx, b[1] - ny];
+    let p2 = [b[0] + nx, b[1] + ny];
+    let p3 = [a[0] + nx, a[1] + ny];
+
+    if is_top {
+        push_quad(verts, [p0[0], p0[1], z1], [p1[0], p1[1], z1], [p2[0], p2[1], z1], [p3[0], p3[1], z1], [0.0, 0.0, 1.0], color, specular, shininess);
+    } else {
+        push_quad(verts, [p3[0], p3[1], z0], [p2[0], p2[1], z0], [p1[0], p1[1], z0], [p0[0], p0[1], z0], [0.0, 0.0, -1.0], color, specular, shininess);
+    }
+    // Left & right 3D ribbon bevel walls
+    push_quad(verts, [p0[0], p0[1], z0], [p1[0], p1[1], z0], [p1[0], p1[1], z1], [p0[0], p0[1], z1], neg_side_n, color, specular, shininess);
+    push_quad(verts, [p2[0], p2[1], z0], [p3[0], p3[1], z0], [p3[0], p3[1], z1], [p2[0], p2[1], z1], side_n, color, specular, shininess);
 }
 
 fn push_box_3d(
@@ -1620,6 +1877,8 @@ in vec3 v_color;
 in vec2 v_mat;
 
 uniform vec3 u_eye;
+uniform vec3 u_cam_right;
+uniform vec3 u_cam_up;
 
 out vec4 out_color;
 
@@ -1630,34 +1889,40 @@ void main() {
         N = -N;
     }
 
-    // 3-Point Studio CAD Lighting Rig
-    vec3 L_key  = normalize(vec3(0.46, -0.58, 0.67));
-    vec3 L_fill = normalize(vec3(-0.62, 0.48, 0.62));
-    vec3 L_rim  = normalize(vec3(0.05, 0.82, 0.56));
+    // Camera-anchored 3-Point CAD Studio Rig (illuminates Top, Bottom, and Side inspections equally crisply!)
+    vec3 L_key  = normalize(V * 0.42 + u_cam_right * 0.54 + u_cam_up * 0.72);
+    vec3 L_fill = normalize(V * 0.36 - u_cam_right * 0.72 + u_cam_up * 0.14);
+    vec3 L_rim  = normalize(-V * 0.22 - u_cam_up * 0.76 + u_cam_right * 0.28);
 
     float diff_key  = max(dot(N, L_key), 0.0);
     float diff_fill = max(dot(N, L_fill), 0.0);
     float diff_rim  = max(dot(N, L_rim), 0.0);
 
-    // Hemisphere ambient sky/ground gradient
-    float hemi = 0.5 + 0.5 * N.z;
-    vec3 ambient = mix(vec3(0.16, 0.17, 0.20), vec3(0.32, 0.34, 0.38), hemi);
+    // Subtle screen-space geometric crease / bevel relief so every pin cavity, IC slot & pad edge pops
+    vec3 dNdx = dFdx(N);
+    vec3 dNdy = dFdy(N);
+    float crease = clamp((length(dNdx) + length(dNdy)) * 0.55, 0.0, 1.0);
+
+    // Studio hemisphere ambient
+    float hemi = 0.5 + 0.5 * dot(N, u_cam_up);
+    vec3 ambient = mix(vec3(0.18, 0.19, 0.23), vec3(0.34, 0.36, 0.41), hemi);
 
     vec3 H_key = normalize(L_key + V);
     vec3 H_fill = normalize(L_fill + V);
     float spec_strength = v_mat.x;
-    float shininess = max(v_mat.y, 4.0);
+    float shininess = max(v_mat.y, 6.0);
     float spec = pow(max(dot(N, H_key), 0.0), shininess) * spec_strength
-               + pow(max(dot(N, H_fill), 0.0), shininess * 0.6) * (spec_strength * 0.35);
+               + pow(max(dot(N, H_fill), 0.0), shininess * 0.65) * (spec_strength * 0.38);
 
-    // Subtle grazing Fresnel sheen for realistic solder mask & metallic IC leads
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0) * spec_strength * 0.25;
+    // Grazing Fresnel sheen + micro-bevel catchlight on sharp 3D edges
+    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 4.0) * spec_strength * 0.24;
+    float bevel_highlight = crease * (0.09 + 0.16 * spec_strength);
 
-    vec3 lit = v_color * (ambient + diff_key * vec3(0.95, 0.93, 0.89) + diff_fill * vec3(0.34, 0.38, 0.46) + diff_rim * 0.18)
-             + vec3(1.0, 0.98, 0.95) * (spec + fresnel);
+    vec3 lit = v_color * (ambient + diff_key * vec3(0.96, 0.94, 0.90) + diff_fill * vec3(0.38, 0.42, 0.50) + diff_rim * 0.20)
+             + vec3(1.0, 0.98, 0.95) * (spec + fresnel + bevel_highlight);
 
     // Soft filmic shoulder to prevent specular blowout
-    lit = lit / (vec3(1.0) + lit * 0.22);
+    lit = lit / (vec3(1.0) + lit * 0.20);
     out_color = vec4(clamp(lit, 0.0, 1.0), 1.0);
 }
 "#;
@@ -1724,27 +1989,73 @@ pub fn draw_hardware_3d_studio(
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = response.rect;
 
-    // Rich Dark CAD Studio gradient backdrop
-    painter.rect_filled(rect, 0.0, Color32::from_rgb(20, 23, 29));
+    // Rich Dark CAD Studio backdrop
+    painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 22, 28));
 
-    // Orbit (Left-drag), Pan (Middle/Right-drag), Zoom (Scroll)
-    if response.dragged_by(egui::PointerButton::Primary) {
-        let d = response.drag_delta();
-        state.cam_3d_yaw += d.x as f64 * 0.42;
-        state.cam_3d_pitch = (state.cam_3d_pitch + d.y as f64 * 0.38).clamp(-88.0, 88.0);
-    } else if response.dragged_by(egui::PointerButton::Middle)
-        || response.dragged_by(egui::PointerButton::Secondary)
-    {
-        let d = response.drag_delta();
-        let pan_speed = (0.14 / state.cam_3d_zoom.max(0.2)) as f64;
-        let (sy, cy) = (state.cam_3d_yaw as f64).to_radians().sin_cos();
-        state.cam_3d_pan.x -= (d.x as f64 * cy + d.y as f64 * sy) * pan_speed;
-        state.cam_3d_pan.y -= (-d.x as f64 * sy + d.y as f64 * cy) * pan_speed;
+    // Reserve top-right region for the interactive 3D Camera Navigation Bar so clicks there don't orbit
+    let nav_rect = Rect::from_min_size(
+        Pos2::new((rect.right() - 574.0).max(rect.left() + 8.0), rect.top() + 10.0),
+        Vec2::new(564.0, 34.0),
+    );
+    let pointer_in_nav = ui
+        .input(|i| i.pointer.interact_pos())
+        .is_some_and(|p| nav_rect.contains(p));
+
+    let bb = state.engine().pcb.outline_bbox();
+    let board_span = bb.width().max(bb.height()).max(30.0) as f32;
+    let cur_dist = (board_span * 1.18) / (state.cam_3d_zoom as f32).max(0.18);
+
+    // Compute current 3D camera basis for exact 1:1 screen-locked panning
+    let compute_basis = |yaw_deg: f64, pitch_deg: f64, dist: f32, target: [f32; 3]| -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
+        let yr = (yaw_deg as f32).to_radians();
+        let pr = (pitch_deg as f32).to_radians();
+        let horiz = dist * pr.cos();
+        let eye = [
+            target[0] + horiz * yr.sin(),
+            target[1] - horiz * yr.cos(),
+            target[2] + dist * pr.sin(),
+        ];
+        let world_up = if pr.cos() >= 0.0 { [0.0, 0.0, 1.0] } else { [0.0, 0.0, -1.0] };
+        let f = normalize3([target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]]);
+        let right = normalize3(cross3(f, world_up));
+        let up = normalize3(cross3(right, f));
+        (eye, right, up, world_up)
+    };
+
+    if !pointer_in_nav {
+        let shift_held = ui.input(|i| i.modifiers.shift);
+        let pan_drag = response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+            || (shift_held && response.dragged_by(egui::PointerButton::Primary));
+
+        if pan_drag {
+            // Exact 1:1 screen-space panning along camera Right & Up 3D basis vectors
+            let d = response.drag_delta();
+            let (_, cam_right, cam_up, _) =
+                compute_basis(state.cam_3d_yaw, state.cam_3d_pitch, cur_dist, state.cam_3d_target);
+            let mm_per_px = (2.0 * cur_dist * 19.0_f32.to_radians().tan()) / rect.height().max(1.0);
+            for k in 0..3 {
+                state.cam_3d_target[k] += (-d.x * cam_right[k] + d.y * cam_up[k]) * mm_per_px;
+            }
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            // Natural non-inverted turntable orbit: dragging right rotates front of board right!
+            let d = response.drag_delta();
+            state.cam_3d_yaw -= d.x as f64 * 0.42;
+            state.cam_3d_pitch = (state.cam_3d_pitch + d.y as f64 * 0.38).clamp(-88.5, 88.5);
+        }
+
+        if response.double_clicked() {
+            state.cam_3d_yaw = -28.0;
+            state.cam_3d_pitch = 48.0;
+            state.cam_3d_zoom = 1.15;
+            state.cam_3d_target = [0.0, 0.0, 0.8];
+        }
     }
+
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
-            state.cam_3d_zoom = (state.cam_3d_zoom * (scroll as f64 * 0.0022).exp()).clamp(0.25, 8.0);
+            state.cam_3d_zoom = (state.cam_3d_zoom * (scroll as f64 * 0.0024).exp()).clamp(0.22, 10.0);
         }
     }
 
@@ -1754,28 +2065,14 @@ pub fn draw_hardware_3d_studio(
     let mesh_arc = state.cached_3d_vertices.clone();
     let tri_count = mesh_arc.len() / 3;
 
-    let bb = state.engine().pcb.outline_bbox();
-    let board_span = bb.width().max(bb.height()).max(30.0) as f32;
-    let dist = (board_span * 1.18) / (state.cam_3d_zoom as f32).max(0.2);
+    let dist = (board_span * 1.18) / (state.cam_3d_zoom as f32).max(0.18);
+    let target = state.cam_3d_target;
+    let (eye, cam_right, cam_up, world_up) =
+        compute_basis(state.cam_3d_yaw, state.cam_3d_pitch, dist, target);
 
-    let yaw_rad = (state.cam_3d_yaw as f32).to_radians();
-    let pitch_rad = (state.cam_3d_pitch as f32).to_radians();
-    // pitch = 52° looks down from above (+Z); pitch = 0° looks edge-on; pitch = -52° looks from underneath!
-    let horiz = dist * pitch_rad.cos();
-    let target = [state.cam_3d_pan.x as f32, state.cam_3d_pan.y as f32, 0.8_f32];
-    let eye = [
-        target[0] + horiz * yaw_rad.sin(),
-        target[1] - horiz * yaw_rad.cos(),
-        target[2] + dist * pitch_rad.sin(),
-    ];
-    let up = if pitch_rad.cos() >= 0.0 {
-        [0.0, 0.0, 1.0]
-    } else {
-        [0.0, 0.0, -1.0]
-    };
     let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
-    let proj = Mat4::perspective(38.0_f32.to_radians(), aspect, 1.0, board_span * 12.0 + 500.0);
-    let view = Mat4::look_at(eye, target, up);
+    let proj = Mat4::perspective(38.0_f32.to_radians(), aspect, 0.8, board_span * 14.0 + 600.0);
+    let view = Mat4::look_at(eye, target, world_up);
     let mvp = proj.mul(view);
 
     let cb = egui_glow::CallbackFn::new(move |info, glow_painter| {
@@ -1823,6 +2120,12 @@ pub fn draw_hardware_3d_studio(
             if let Some(loc_eye) = gl.get_uniform_location(res.program, "u_eye") {
                 gl.uniform_3_f32_slice(Some(&loc_eye), &eye);
             }
+            if let Some(loc_r) = gl.get_uniform_location(res.program, "u_cam_right") {
+                gl.uniform_3_f32_slice(Some(&loc_r), &cam_right);
+            }
+            if let Some(loc_u) = gl.get_uniform_location(res.program, "u_cam_up") {
+                gl.uniform_3_f32_slice(Some(&loc_u), &cam_up);
+            }
 
             gl.bind_vertex_array(Some(res.vao));
             gl.draw_arrays(glow::TRIANGLES, 0, res.vertex_count);
@@ -1838,23 +2141,106 @@ pub fn draw_hardware_3d_studio(
         callback: Arc::new(cb),
     });
 
-    // Crisp HUD overlay inside 3D viewport corner
-    let hud_bg = Rect::from_min_size(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 30.0),
-        Vec2::new(560.0, 22.0),
+    // Effortless On-Screen 3D Camera Navigation Bar (1-click Presets, Flip, Zoom, Fit)
+    painter.rect_filled(
+        nav_rect,
+        6.0,
+        Color32::from_rgba_unmultiplied(15, 19, 26, 232),
     );
-    painter.rect_filled(hud_bg, 2.0, Color32::from_rgba_unmultiplied(15, 18, 23, 210));
+    painter.rect_stroke(
+        nav_rect,
+        6.0,
+        egui::Stroke::new(1.0_f32, Color32::from_rgb(56, 68, 86)),
+        egui::StrokeKind::Inside,
+    );
+    let mut nav_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(nav_rect.shrink2(Vec2::new(8.0, 4.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    nav_ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+    let cam_btn = |ui: &mut Ui, label: &str| -> bool {
+        ui.add_sized(
+            [48.0, 24.0],
+            egui::Button::new(
+                egui::RichText::new(label)
+                    .size(11.0)
+                    .strong()
+                    .color(Color32::from_rgb(226, 234, 244)),
+            )
+            .fill(Color32::from_rgb(31, 38, 49)),
+        )
+        .clicked()
+    };
+    if cam_btn(&mut nav_ui, "ISO") {
+        state.cam_3d_yaw = -28.0;
+        state.cam_3d_pitch = 48.0;
+        state.cam_3d_target = [0.0, 0.0, 0.8];
+    }
+    if cam_btn(&mut nav_ui, "TOP") {
+        state.cam_3d_yaw = 0.0;
+        state.cam_3d_pitch = 88.5;
+        state.cam_3d_target = [0.0, 0.0, 0.8];
+    }
+    if cam_btn(&mut nav_ui, "BOT") {
+        state.cam_3d_yaw = 180.0;
+        state.cam_3d_pitch = -88.5;
+        state.cam_3d_target = [0.0, 0.0, 0.8];
+    }
+    if cam_btn(&mut nav_ui, "FRONT") {
+        state.cam_3d_yaw = 0.0;
+        state.cam_3d_pitch = 6.0;
+    }
+    if cam_btn(&mut nav_ui, "LEFT") {
+        state.cam_3d_yaw = -90.0;
+        state.cam_3d_pitch = 8.0;
+    }
+    if cam_btn(&mut nav_ui, "RIGHT") {
+        state.cam_3d_yaw = 90.0;
+        state.cam_3d_pitch = 8.0;
+    }
+    if cam_btn(&mut nav_ui, "FLIP") {
+        state.cam_3d_pitch = -state.cam_3d_pitch;
+        state.cam_3d_yaw = (state.cam_3d_yaw + 180.0).rem_euclid(360.0) - 180.0;
+    }
+    if nav_ui
+        .add_sized([30.0, 24.0], egui::Button::new(egui::RichText::new("+").size(13.0).strong()))
+        .on_hover_text("Zoom In")
+        .clicked()
+    {
+        state.cam_3d_zoom = (state.cam_3d_zoom * 1.25).min(10.0);
+    }
+    if nav_ui
+        .add_sized([30.0, 24.0], egui::Button::new(egui::RichText::new("-").size(13.0).strong()))
+        .on_hover_text("Zoom Out")
+        .clicked()
+    {
+        state.cam_3d_zoom = (state.cam_3d_zoom / 1.25).max(0.22);
+    }
+    if cam_btn(&mut nav_ui, "FIT") {
+        state.cam_3d_yaw = -28.0;
+        state.cam_3d_pitch = 48.0;
+        state.cam_3d_zoom = 1.15;
+        state.cam_3d_target = [0.0, 0.0, 0.8];
+    }
+
+    // Crisp HUD overlay inside 3D viewport bottom-left corner
+    let hud_bg = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 32.0),
+        Vec2::new(630.0, 24.0),
+    );
+    painter.rect_filled(hud_bg, 4.0, Color32::from_rgba_unmultiplied(15, 18, 23, 218));
     painter.text(
-        hud_bg.left_center() + Vec2::new(8.0, 0.0),
+        hud_bg.left_center() + Vec2::new(10.0, 0.0),
         Align2::LEFT_CENTER,
         format!(
-            "OPENGL 3.3 Z-BUFFER  |  {} TRIANGLES  |  YAW {:+.0}°  PITCH {:+.0}°  ZOOM {:.0}%  |  LMB Orbit · RMB Pan · Scroll Zoom",
+            "3D HARDWARE VIEWPORT  |  {} TRIANGLES  |  YAW {:+.0}°  PITCH {:+.0}°  ZOOM {:.0}%  |  Left-Drag: Orbit · Right-Drag: Pan · Scroll: Zoom",
             tri_count,
             state.cam_3d_yaw,
             state.cam_3d_pitch,
             state.cam_3d_zoom * 100.0
         ),
         FontId::monospace(10.5),
-        Color32::from_rgb(190, 202, 218),
+        Color32::from_rgb(196, 208, 224),
     );
 }

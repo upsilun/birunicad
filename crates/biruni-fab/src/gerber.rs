@@ -1,5 +1,6 @@
 use biruni_engine::geom::{
-    BBox, V2, cad_vector_text_segments, fp_local_to_board, sample_3pt_arc, triangulate_polygon,
+    BBox, V2, cad_vector_text_segments, fp_local_to_board, sample_3pt_arc,
+    triangulate_zone_even_odd,
 };
 use biruni_engine::pcb::{GraphicShape, PadKind, PadShape, PcbBoard};
 use serde::{Deserialize, Serialize};
@@ -735,11 +736,11 @@ pub fn parse_gerber(name: &str, src: &str) -> GerberDocument {
         if line == "G37*" {
             in_region = false;
             if region_pts.len() >= 3 {
-                let pts = std::mem::take(&mut region_pts);
-                for &p in &pts {
+                let raw_pts = std::mem::take(&mut region_pts);
+                for &p in &raw_pts {
                     doc.bbox.include(p);
                 }
-                let triangles = triangulate_polygon(&pts);
+                let (pts, triangles) = triangulate_zone_even_odd(&raw_pts);
                 doc.primitives.push(GerberPrimitive::Region { pts, triangles });
             }
             continue;
@@ -764,13 +765,12 @@ pub fn parse_gerber(name: &str, src: &str) -> GerberDocument {
             let target = V2::new(nx, ny);
             if line.ends_with("D02*") {
                 if in_region && !region_pts.is_empty() {
-                    // Sub-contour break inside G36..G37: flush previous contour
-                    let pts = std::mem::take(&mut region_pts);
-                    if pts.len() >= 3 {
-                        for &p in &pts {
+                    let raw_pts = std::mem::take(&mut region_pts);
+                    if raw_pts.len() >= 3 {
+                        for &p in &raw_pts {
                             doc.bbox.include(p);
                         }
-                        let triangles = triangulate_polygon(&pts);
+                        let (pts, triangles) = triangulate_zone_even_odd(&raw_pts);
                         doc.primitives.push(GerberPrimitive::Region { pts, triangles });
                     }
                 }
